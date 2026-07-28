@@ -16,7 +16,7 @@ from accounting.api.serializers import (
 from core.models import Product, CustomUser
 from core.api.serializers import ProductSerializer, ProductUpdateSerializer, CustomUserSerializer
 from django.shortcuts import get_object_or_404
-import datetime
+from datetime import datetime
 from django.utils import timezone
 from decimal import Decimal
 
@@ -730,17 +730,33 @@ class StockRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
 #     filter_backends = [filters.SearchFilter]
 #     search_fields = ["customer__username", "customer__first_name", "customer__last_name", "product__name", "product__store__name"]
 
-from django.db.models import Value, CharField, Case, When, F
-from django.db.models.functions import Concat
+from django.db.models import Value, CharField, Case, When, F,DecimalField
+from django.db.models.functions import Concat,Coalesce
+from decimal import Decimal
 
 class ShortSaleListAPIView(ListAPIView):
     serializer_class = ShortSaleSerializer
     pagination_class = CustomPagination
     filter_backends = [filters.SearchFilter]
+    search_fields = ["sale_text"]
 
-    search_fields = ["sale_text"]   # <- annotate olunan field
+    def _get_multiplier(self, product):
+        """
+        Məhsulun vahidinə görə çarpanı qaytarır
+        """
+        if not product:
+            return Decimal('1')
+        
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return Decimal(str(product.unit_weight))
+            if product.unit_length:
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
 
     def get_queryset(self):
+        # Müştəri adını birləşdir
         full_name = Concat(
             F("customer__first_name"), Value(" "), F("customer__last_name")
         )
@@ -757,23 +773,137 @@ class ShortSaleListAPIView(ListAPIView):
             output_field=CharField()
         )
 
+        # Unit weight/length üçün yardımçı annotasiyalar
+        unit_weight_value = Case(
+            When(
+                product__unit="piece",
+                product__unit_weight__isnull=False,
+                then=F("product__unit_weight")
+            ),
+            default=Value(1, output_field=DecimalField()),
+            output_field=DecimalField()
+        )
+
+        unit_length_value = Case(
+            When(
+                product__unit="piece",
+                product__unit_length__isnull=False,
+                then=F("product__unit_length")
+            ),
+            default=Value(1, output_field=DecimalField()),
+            output_field=DecimalField()
+        )
+
+        # Çarpanı hesabla (multiplier)
+        multiplier = Case(
+            # piece + unit_weight varsa
+            When(
+                product__unit="piece",
+                product__unit_weight__isnull=False,
+                then=F("product__unit_weight")
+            ),
+            # piece + unit_length varsa
+            When(
+                product__unit="piece",
+                product__unit_length__isnull=False,
+                then=F("product__unit_length")
+            ),
+            # piece (çəkisiz) - multiplier = 1
+            When(
+                product__unit="piece",
+                then=Value(1, output_field=DecimalField())
+            ),
+            # kg - multiplier = 1
+            When(
+                product__unit="kg",
+                then=Value(1, output_field=DecimalField())
+            ),
+            # metre - multiplier = 1
+            When(
+                product__unit="metre",
+                then=Value(1, output_field=DecimalField())
+            ),
+            default=Value(1, output_field=DecimalField()),
+            output_field=DecimalField()
+        )
+
+        # Ümumi dəyər: multiplier * amount * price (yalnız status="S" olduqda)
+        total_value = Case(
+            When(
+                status="S",
+                then=F("amount") * F("price") * multiplier
+            ),
+            default=Value(0, output_field=DecimalField()),
+            output_field=DecimalField()
+        )
+
+        # Ümumi çəki/uzunluq: multiplier * amount
+        total_measure = Case(
+            When(
+                status="S",
+                then=F("amount") * multiplier
+            ),
+            default=Value(0, output_field=DecimalField()),
+            output_field=DecimalField()
+        )
+
+        # Vahid göstəricisi
+        unit_display = Case(
+            When(
+                product__unit="kg",
+                then=Value("kq")
+            ),
+            When(
+                product__unit="metre",
+                then=Value("m")
+            ),
+            When(
+                product__unit="piece",
+                product__unit_weight__isnull=False,
+                then=Concat(
+                    Value("əd. ("),
+                    F("product__unit_weight"),
+                    Value(" kq/əd.)")
+                )
+            ),
+            When(
+                product__unit="piece",
+                product__unit_length__isnull=False,
+                then=Concat(
+                    Value("əd. ("),
+                    F("product__unit_length"),
+                    Value(" m/əd.)")
+                )
+            ),
+            When(
+                product__unit="piece",
+                then=Value("əd.")
+            ),
+            default=Value("-"),
+            output_field=CharField()
+        )
+
+        # Sale text (axtarış üçün)
+        sale_text = Concat(
+            customer_name,
+            Value(" - "),
+            F("product__name"),
+            Value(" - "),
+            F("datetime"),
+            Value(")"),
+            output_field=CharField()
+        )
+
         return (
             Sale.objects
-            .select_related("customer", "product", )
+            .select_related("customer", "product")
             .annotate(
-                sale_text=Concat(
-                    customer_name,
-                    Value(" - "),
-                    F("product__name"),
-                    Value(" - "),
-                    # F("product__store__name"),
-                    # Value(" ("),
-                    F("datetime"),
-                    Value(")"),
-                    output_field=CharField()
-
-                )
+                sale_text=sale_text,
+                total_value=total_value,
+                total_measure=total_measure,
+                unit_display=unit_display
             )
+            .order_by("-datetime")
         )
 
 class SaleListAPIView(ListAPIView):
@@ -1267,7 +1397,29 @@ class PaymentListAPIView(ListAPIView):
     pagination_class = CustomPagination
     filter_backends = [filters.SearchFilter]
     search_fields = ["customer__username", "customer__first_name", "customer__last_name"]
-
+    def list(self, request, *args, **kwargs):
+        # Bütün ödənişləri əldə edirik (filter tətbiq olunarsa o da daxil)
+        queryset = self.filter_queryset(self.get_queryset())
+        
+        # Ümumi məbləği hesablayırıq
+        total_amount = sum(payment.amount for payment in queryset)
+        
+        # Pagination tətbiq edirik
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            serializer = self.get_serializer(page, many=True)
+            # Pagination response-u alırıq
+            response = self.get_paginated_response(serializer.data)
+            # Pagination response-un data hissəsinə total_amount əlavə edirik
+            response.data['total_amount'] = total_amount
+            return response
+        
+        # Əgər pagination yoxdursa (nadir hal)
+        serializer = self.get_serializer(queryset, many=True)
+        return Response({
+            'results': serializer.data,
+            'total_amount': total_amount
+        }, status=status.HTTP_200_OK)
 # class PaymentCreateAPIView(CreateAPIView):
 #     queryset = Payment.objects.all()
 #     serializer_class = PaymentCreateSerializer
@@ -1660,35 +1812,71 @@ class ReturnBackCreateAPIView(CreateAPIView):
         if serializer.is_valid():
             instance = serializer.save()
             amount = request.data.get("amount")
-            rb_status = instance.status # returnback status
+            rb_status = instance.status  # returnback status
             sale = instance.sale
-            sale_amount = sale.amount - Decimal(str(amount))
-            sale.amount = sale_amount
+            
+            # ================== DECIMAL ÇEVİRMƏLƏRİ ==================
+            # Bütün dəyərləri Decimal-ə çevir
+            amount_decimal = Decimal(str(amount))
+            sale_amount_decimal = Decimal(str(sale.amount))
+            
+            # Satışın miqdarını yenilə
+            sale.amount = sale_amount_decimal - amount_decimal
             sale.save()
+            
             if rb_status == "I":
-                sale.product.amount = sale.product.amount + instance.amount
+                # Məhsulun miqdarını artır (işlək vəziyyətdə qaytarılıb)
+                product_amount = Decimal(str(sale.product.amount))
+                sale.product.amount = product_amount + amount_decimal
                 sale.product.save()
+                
                 if hasattr(sale.product, "stock"):
-                    sale.product.stock.amount = sale.product.stock.amount + instance.amount
+                    stock_amount = Decimal(str(sale.product.stock.amount))
+                    sale.product.stock.amount = stock_amount + amount_decimal
                     sale.product.stock.save()
+            
+            # ================== MULTIPLIER HESABLA ==================
+            def get_multiplier(product):
+                if not product:
+                    return Decimal('1')
+                
+                if product.unit == 'piece':
+                    if product.unit_weight:
+                        return Decimal(str(product.unit_weight))
+                    if product.unit_length:
+                        return Decimal(str(product.unit_length))
+                    return Decimal('1')
+                return Decimal('1')
+            
+            multiplier = get_multiplier(sale.product)
+            
+            # ================== PRODUCT ACTION ==================
             ProductAction.objects.create(
-                product = sale.product,
-                customer = sale.customer,
-                date = request.data.get("date"),
-                return_product_number = float(amount),
-                remaining_product_number = sale.product.amount,
-                action = "Geri qaytarıldı"
+                product=sale.product,
+                customer=sale.customer,
+                date=request.data.get("date"),
+                return_product_number=float(amount_decimal),
+                remaining_product_number=float(Decimal(str(sale.product.amount))),
+                action="Geri qaytarıldı"
             )
+            
+            # ================== CUSTOMER ACTION ==================
             customeractionlist = CustomerActionList.objects.create()
+            
+            # sale.price və sale.amount Decimal-ə çevir
+            sale_price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+            sale_amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+            
             CustomerAction.objects.create(
-                customeractionlist = customeractionlist,
-                customer = sale.customer,
-                product = sale.product,
-                date = request.data.get("date"),
-                product_price = sale.price * sale.amount,
-                return_amount = sale.price * float(amount),
-                action = "Geri qaytarma icra olundu"
+                customeractionlist=customeractionlist,
+                customer=sale.customer,
+                product=sale.product,
+                date=request.data.get("date"),
+                product_price=float(sale_price * sale_amount),
+                return_amount=float(sale_price * amount_decimal),
+                action="Geri qaytarma icra olundu"
             )
+            
             response_data = {
                 "message": f"{amount} ədəd '{sale.product.name}' məhsulu geri qaytarıldı."
             }
@@ -1704,82 +1892,129 @@ class ReturnBackRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
         instance = self.get_object()
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         if serializer.is_valid():
-            previous_instance_amount = instance.amount
+            previous_instance_amount = Decimal(str(instance.amount))
             previous_instance_status = instance.status
+            
             serializer.save()
-            instance.sale.amount = instance.sale.amount + previous_instance_amount - instance.amount
+            
+            # Bütün dəyərləri Decimal-ə çevir
+            current_amount = Decimal(str(instance.amount))
+            sale_amount = Decimal(str(instance.sale.amount))
+            
+            instance.sale.amount = sale_amount + previous_instance_amount - current_amount
             instance.sale.save()
+            
+            # Product miqdarını yenilə
+            product_amount = Decimal(str(instance.sale.product.amount))
+            
             if previous_instance_status == "Y" and instance.status == "I":
-                instance.sale.product.amount = instance.sale.product.amount + instance.amount
+                instance.sale.product.amount = product_amount + current_amount
                 instance.sale.product.save()
                 if hasattr(instance.sale.product, "stock"):
-                    instance.sale.product.stock.amount = instance.sale.product.stock.amount + instance.amount
+                    stock_amount = Decimal(str(instance.sale.product.stock.amount))
+                    instance.sale.product.stock.amount = stock_amount + current_amount
                     instance.sale.product.stock.save()
+                    
             elif previous_instance_status == "I" and instance.status == "Y":
-                instance.sale.product.amount = instance.sale.product.amount - instance.amount
+                instance.sale.product.amount = product_amount - current_amount
                 instance.sale.product.save()
                 if hasattr(instance.sale.product, "stock"):
-                    instance.sale.product.stock.amount = instance.sale.product.stock.amount - instance.amount
+                    stock_amount = Decimal(str(instance.sale.product.stock.amount))
+                    instance.sale.product.stock.amount = stock_amount - current_amount
                     instance.sale.product.stock.save()
+                    
             elif previous_instance_status == "I" and instance.status == "I":
-                instance.sale.product.amount = instance.sale.product.amount - previous_instance_amount + instance.amount
+                instance.sale.product.amount = product_amount - previous_instance_amount + current_amount
                 instance.sale.product.save()
                 if hasattr(instance.sale.product, "stock"):
-                    instance.sale.product.stock.amount = instance.sale.product.stock.amount - previous_instance_amount + instance.amount
+                    stock_amount = Decimal(str(instance.sale.product.stock.amount))
+                    instance.sale.product.stock.amount = stock_amount - previous_instance_amount + current_amount
                     instance.sale.product.stock.save()
 
+            # get_multiplier funksiyası
+            def get_multiplier(product):
+                if not product:
+                    return Decimal('1')
+                
+                if product.unit == 'piece':
+                    if product.unit_weight:
+                        return Decimal(str(product.unit_weight))
+                    if product.unit_length:
+                        return Decimal(str(product.unit_length))
+                    return Decimal('1')
+                return Decimal('1')
+            
+            multiplier = get_multiplier(instance.sale.product)
+            
             ProductAction.objects.create(
-                product = instance.sale.product,
-                customer = instance.sale.customer,
-                date = request.data.get("date"),
-                return_product_number = instance.amount - previous_instance_amount,
-                remaining_product_number = instance.sale.product.amount,
-                action = "Geri qaytarıldı"
+                product=instance.sale.product,
+                customer=instance.sale.customer,
+                date=request.data.get("date"),
+                return_product_number=float(current_amount - previous_instance_amount),
+                remaining_product_number=float(Decimal(str(instance.sale.product.amount))),
+                action="Geri qaytarıldı"
             )
+            
             customeractionlist = CustomerActionList.objects.create()
+            
+            sale_price = Decimal(str(instance.sale.price)) if instance.sale.price else Decimal('0')
+            sale_amount = Decimal(str(instance.sale.amount)) if instance.sale.amount else Decimal('0')
+            
             CustomerAction.objects.create(
-                customeractionlist = customeractionlist,
-                customer = instance.sale.customer,
-                product = instance.sale.product,
-                date = request.data.get("date"),
-                product_price = instance.sale.price * instance.amount,
-                return_amount = instance.sale.price * instance.amount,
-                action = "Geri qaytarma icra olundu"
+                customeractionlist=customeractionlist,
+                customer=instance.sale.customer,
+                product=instance.sale.product,
+                date=request.data.get("date"),
+                product_price=float(sale_price * sale_amount),
+                return_amount=float(sale_price * current_amount),
+                action="Geri qaytarma icra olundu"
             )
             return Response(serializer.data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     
     def delete(self, request, *args, **kwargs):
         instance = self.get_object()
-        instance.sale.amount = instance.sale.amount + instance.amount
+        
+        # Bütün dəyərləri Decimal-ə çevir
+        instance_amount = Decimal(str(instance.amount))
+        sale_amount = Decimal(str(instance.sale.amount))
+        product_amount = Decimal(str(instance.sale.product.amount))
+        
+        instance.sale.amount = sale_amount + instance_amount
         instance.sale.save()
-        instance.sale.product.amount = instance.sale.product.amount - instance.amount
+        
+        instance.sale.product.amount = product_amount - instance_amount
         instance.sale.product.save()
 
         if hasattr(instance.sale.product, "stock"):
-            instance.sale.product.stock.amount = instance.sale.product.stock.amount - instance.amount
+            stock_amount = Decimal(str(instance.sale.product.stock.amount))
+            instance.sale.product.stock.amount = stock_amount - instance_amount
             instance.sale.product.stock.save()
 
         ProductAction.objects.create(
-            product = instance.sale.product,
-            customer = instance.sale.customer,
-            date = timezone.now().date(),
-            return_product_number = instance.amount,
-            remaining_product_number = instance.sale.product.amount,
-            action = "Geri qaytarma ləğv edildi"
+            product=instance.sale.product,
+            customer=instance.sale.customer,
+            date=timezone.now().date(),
+            return_product_number=float(instance_amount),
+            remaining_product_number=float(Decimal(str(instance.sale.product.amount))),
+            action="Geri qaytarma ləğv edildi"
         )
+        
         customeractionlist = CustomerActionList.objects.create()
+        
+        sale_price = Decimal(str(instance.sale.price)) if instance.sale.price else Decimal('0')
+        sale_amount_new = Decimal(str(instance.sale.amount)) if instance.sale.amount else Decimal('0')
+        
         CustomerAction.objects.create(
-            customeractionlist = customeractionlist,
-            customer = instance.sale.customer,
-            product = instance.sale.product,
-            date = timezone.now().date(),
-            product_price = instance.sale.price * instance.amount,
-            return_amount = instance.sale.price * instance.amount,
-            action = "Geri qaytarma ləğv edildi"
+            customeractionlist=customeractionlist,
+            customer=instance.sale.customer,
+            product=instance.sale.product,
+            date=timezone.now().date(),
+            product_price=float(sale_price * sale_amount_new),
+            return_amount=float(sale_price * instance_amount),
+            action="Geri qaytarma ləğv edildi"
         )
         return super().delete(request, *args, **kwargs)
-
 
 class ExpenseListAPIView(ListAPIView):
     queryset = Expense.objects.all()
@@ -1805,188 +2040,389 @@ class InvoiceListAPIView(ListAPIView):
     
     serializer_class = SaleSerializer
 
+
+
+
 class DashboardAPIView(APIView):
+    permission_classes = (IsAdminUser,)
+
+    def _get_multiplier(self, product):
+        if not product:
+            return Decimal('1')
+        
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return Decimal(str(product.unit_weight))
+            if product.unit_length:
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
+
+    def _get_sale_total_value(self, sale):
+        if not sale or not sale.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        
+        return multiplier * amount * price
+
+    def _get_sale_total_cost(self, sale):
+        if not sale or not sale.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        cost_price = Decimal(str(sale.product.cost_price)) if sale.product.cost_price else Decimal('0')
+        
+        return multiplier * amount * cost_price
+
+    def _get_purchase_total_value(self, purchase):
+        if not purchase or not purchase.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(purchase.product)
+        amount = Decimal(str(purchase.amount)) if purchase.amount else Decimal('0')
+        price = Decimal(str(purchase.price)) if purchase.price else Decimal('0')
+        
+        return multiplier * amount * price
+
+    def _get_stock_total_value(self, stock):
+        if not stock or not stock.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(stock.product)
+        amount = Decimal(str(stock.amount)) if stock.amount else Decimal('0')
+        cost_price = Decimal(str(stock.product.cost_price)) if stock.product.cost_price else Decimal('0')
+        
+        return multiplier * amount * cost_price
+
+    def _normalize_month(self, month_str):
+        month_variants = {
+            'yanvar': 1, 'fevral': 2, 'mart': 3, 'aprel': 4,
+            'may': 5, 'iyun': 6, 'iyul': 7, 'avqust': 8,
+            'sentyabr': 9, 'oktyabr': 10, 'noyabr': 11, 'dekabr': 12,
+        }
+        
+        normalized = month_str.lower().strip()
+        normalized = normalized.replace('i̇', 'i').replace('ı', 'i')
+        
+        return month_variants.get(normalized)
+
+    def _get_date_range(self, year, month=None):
+        """
+        Tarix aralığını qaytarır: (start_date, end_date)
+        """
+        if month is not None:
+            # Müəyyən ay
+            start_date = datetime(year, month, 1, 0, 0, 0)
+            if month == 12:
+                end_date = datetime(year + 1, 1, 1, 0, 0, 0)
+            else:
+                end_date = datetime(year, month + 1, 1, 0, 0, 0)
+        else:
+            # Bütün il
+            start_date = datetime(year, 1, 1, 0, 0, 0)
+            end_date = datetime(year + 1, 1, 1, 0, 0, 0)
+        
+        # Vaxt zonasını aktiv et (əgər USE_TZ=True-dirsə)
+        if timezone.is_aware(start_date):
+            start_date = timezone.make_aware(start_date)
+            end_date = timezone.make_aware(end_date)
+        
+        return start_date, end_date
+
     def get(self, request, seller_id, month, year):
         user = get_object_or_404(CustomUser, id=seller_id)
-        months = ["Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun", "Iyul", "Avqust", "Sentyabr", "Oktyabr", "Noyabr", "Dekabr", "All"]
-        try:
-            m = months.index(month) + 1
-        except ValueError as e:
-            return Response({"message": f"{e}"}, status=status.HTTP_400_BAD_REQUEST)
-        if m < 13:
-            sales = Sale.objects.filter(
-                datetime__month = m, datetime__year = year, status = "S"
-            )
-            payments = Payment.objects.filter(
-                datetime__month = m, datetime__year = year
-            )
-            expenses = Expense.objects.filter(
-                date__month = m, date__year = year
-            )
-            returnbacks = ReturnBack.objects.filter(
-                date__month = m, date__year = year
-            )
-            supplierpayments = SupplierPayment.objects.filter(
-                datetime__month = m, datetime__year = year
-            )
-            purchases = Purchase.objects.filter(
-                date__month = m, date__year = year
-            )
+
+        # ================== MONTH PARAMETRİ ==================
+        month_str = str(month).strip()
+
+        if month_str.lower() == "all" or month_str == "0":
+            m = None
+        elif month_str.isdigit():
+            m = int(month_str)
+            if not (1 <= m <= 12):
+                return Response(
+                    {"message": "Ay 1-12 arası olmalıdır (0 = All)"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
         else:
-            sales = Sale.objects.filter(
-                datetime__year = year, status = "S"
-            )
-            payments = Payment.objects.filter(
-                datetime__year = year
-            )
-            expenses = Expense.objects.filter(
-                date__year = year
-            )
-            returnbacks = ReturnBack.objects.filter(
-                date__year = year
-            )
-            supplierpayments = SupplierPayment.objects.filter(
-                datetime__year = year
-            )
-            purchases = Purchase.objects.filter(
-                date__year = year
-            )
-        if user.is_superuser:
-            total_income = sum([payment.amount for payment in payments])
-            total_outcome = sum([expense.amount for expense in expenses])
-            total_returnback = sum([returnback.amount * returnback.sale.price for returnback in returnbacks])
-            total_m_supplierpayments = sum([payment.amount for payment in supplierpayments.filter(currency="M")])
-            total_d_supplierpayments = sum([payment.amount for payment in supplierpayments.filter(currency="D")])
-            total_r_supplierpayments = sum([payment.amount for payment in supplierpayments.filter(currency="R")])
-            total_m_purchase = sum([purchase.price * purchase.amount for purchase in purchases.filter(status="A", purchaselist__currency="M")])
-            total_d_purchase = sum([purchase.price * purchase.amount for purchase in purchases.filter(status="A", purchaselist__currency="D")])
-            total_r_purchase = sum([purchase.price * purchase.amount for purchase in purchases.filter(status="A", purchaselist__currency="R")])
-            total_stock_value = sum([stock.product.cost_price * stock.amount for stock in Stock.objects.all()])
-        else:
+            m = self._normalize_month(month_str)
+            if m is None:
+                return Response(
+                    {"message": f"'{month}' adlı ay tapılmadı."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        # ================== TARİX ARALIĞI ==================
+        start_date, end_date = self._get_date_range(year, m)
+
+        print(f"📅 Date range: {start_date} - {end_date}")
+
+        # ================== SORGULAR - TARİX ARALIĞI İLƏ ==================
+        sales = Sale.objects.filter(
+            datetime__gte=start_date,
+            datetime__lt=end_date,
+            status="S"
+        )
+        
+        payments = Payment.objects.filter(
+            datetime__gte=start_date,
+            datetime__lt=end_date
+        )
+        
+        expenses = Expense.objects.filter(
+            date__gte=start_date.date(),
+            date__lt=end_date.date()
+        )
+        
+        returnbacks = ReturnBack.objects.filter(
+            date__gte=start_date.date(),
+            date__lt=end_date.date()
+        )
+        
+        supplierpayments = SupplierPayment.objects.filter(
+            datetime__gte=start_date,
+            datetime__lt=end_date
+        )
+        
+        purchases = Purchase.objects.filter(
+            date__gte=start_date.date(),
+            date__lt=end_date.date()
+        )
+
+        # ================== SATICI FİLTRİ ==================
+        if not user.is_superuser:
             sales = sales.filter(seller=user)
-            total_income = None
-            total_outcome = None
-            total_returnback = None
-            total_m_supplierpayments = None
-            total_d_supplierpayments = None
-            total_r_supplierpayments = None
-            total_m_purchase = None
-            total_d_purchase = None
-            total_r_purchase = None
-            total_stock_value = None
-        sold_product_number = sum([sale.amount for sale in sales])
-        customer_number = sales.values('customer').distinct().count()
-        total_sale_amount = sum([sale.price * sale.amount for sale in sales])
-        total_cost_amount = sum([Decimal(str(sale.product.cost_price)) * Decimal(str(sale.amount)) for sale in sales])
+
+        # ================== DEBUG ==================
+        print(f"📊 Dashboard - User: {user.username}, Month: {m}, Year: {year}")
+        print(f"📊 Sales count: {sales.count()}")
+        print(f"📊 Payments count: {payments.count()}")
+        print(f"📊 Expenses count: {expenses.count()}")
+        print(f"📊 Purchases count: {purchases.count()}")
+
+        # ================== HESABLAMALAR ==================
+        
+        # ================== SOLD_PRODUCT_NUMBER - VAHİDƏ GÖRƏ ==================
+        # Əvvəl: sadəcə amount cəmi
+        # sold_product_number = sum(float(sale.amount) for sale in sales)
+        
+        # İndi: multiplier * amount (vahidə görə)
+        sold_product_number = Decimal("0")
+        for sale in sales:
+            multiplier = self._get_multiplier(sale.product)
+            amount = Decimal(str(sale.amount or 0))
+            sold_product_number += multiplier * amount
+
+        customer_number = sales.values("customer").distinct().count()
+
+        # Ümumi satış məbləği
+        total_sale_amount = Decimal("0")
+        for sale in sales:
+            total_sale_amount += self._get_sale_total_value(sale)
+
+        # Ümumi maya dəyəri
+        total_cost_amount = Decimal("0")
+        for sale in sales:
+            total_cost_amount += self._get_sale_total_cost(sale)
+
+        # Ümumi gəlir
+        total_income = Decimal("0")
+        for payment in payments:
+            total_income += Decimal(str(payment.amount or 0))
+
+        # Ümumi xərc
+        total_outcome = Decimal("0")
+        for expense in expenses:
+            total_outcome += Decimal(str(expense.amount or 0))
+
+        # Geri qaytarılan məbləğ
+        total_returnback = Decimal("0")
+        for returnback in returnbacks:
+            if returnback.sale and returnback.sale.product:
+                multiplier = self._get_multiplier(returnback.sale.product)
+                amount = Decimal(str(returnback.amount or 0))
+                price = Decimal(str(returnback.sale.price or 0))
+                total_returnback += multiplier * amount * price
+
+        # Tədarükçü ödənişləri
+        total_m_supplierpayments = Decimal("0")
+        total_d_supplierpayments = Decimal("0")
+        total_r_supplierpayments = Decimal("0")
+
+        for payment in supplierpayments:
+            amount = Decimal(str(payment.amount or 0))
+            if payment.currency == "M":
+                total_m_supplierpayments += amount
+            elif payment.currency == "D":
+                total_d_supplierpayments += amount
+            elif payment.currency == "R":
+                total_r_supplierpayments += amount
+
+        # Alışlar
+        total_m_purchase = Decimal("0")
+        total_d_purchase = Decimal("0")
+        total_r_purchase = Decimal("0")
+
+        for purchase in purchases.filter(status="A"):
+            value = self._get_purchase_total_value(purchase)
+            if purchase.purchaselist and purchase.purchaselist.currency == "M":
+                total_m_purchase += value
+            elif purchase.purchaselist and purchase.purchaselist.currency == "D":
+                total_d_purchase += value
+            elif purchase.purchaselist and purchase.purchaselist.currency == "R":
+                total_r_purchase += value
+
+        # Ümumi stok dəyəri
+        total_stock_value = Decimal("0")
+        for stock in Stock.objects.select_related("product"):
+            total_stock_value += self._get_stock_total_value(stock)
+
+        # ================== CAVAB ==================
         dashboard_data = {
-            "sold_product_number": sold_product_number,
+            "sold_product_number": float(sold_product_number),
             "customer_number": customer_number,
-            "total_sale_amount": total_sale_amount,
-            "total_income": total_income,
-            "total_outcome": total_outcome,
-            "total_returnback": total_returnback,
-            "total_cost_amount": total_cost_amount,
-            "total_supplier_m_payment_amount": total_m_supplierpayments,
-            "total_supplier_d_payment_amount": total_d_supplierpayments,
-            "total_supplier_r_payment_amount": total_r_supplierpayments,
-            "total_m_purchase": total_m_purchase,
-            "total_d_purchase": total_d_purchase,
-            "total_r_purchase": total_r_purchase,
-            "total_stock_value": total_stock_value
+            "total_sale_amount": float(total_sale_amount),
+            "total_income": float(total_income),
+            "total_outcome": float(total_outcome),
+            "total_returnback": float(total_returnback),
+            "total_cost_amount": float(total_cost_amount),
+            "total_supplier_m_payment_amount": float(total_m_supplierpayments),
+            "total_supplier_d_payment_amount": float(total_d_supplierpayments),
+            "total_supplier_r_payment_amount": float(total_r_supplierpayments),
+            "total_m_purchase": float(total_m_purchase),
+            "total_d_purchase": float(total_d_purchase),
+            "total_r_purchase": float(total_r_purchase),
+            "total_stock_value": float(total_stock_value),
         }
+
         return Response(dashboard_data, status=status.HTTP_200_OK)
-    permission_classes = (IsAdminUser,)
-    
 class SaleDynamicsAPIView(APIView):
-    def get(self, request, seller_id, filter_data):
+    
+    def _get_multiplier(self, product):
+        if not product:
+            return Decimal('1')
+        
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return Decimal(str(product.unit_weight))
+            if product.unit_length:
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
+
+    def _get_sale_total_value(self, sale):
+        if not sale or not sale.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        
+        return multiplier * amount * price
+
+    def get(self, request, seller_id, filter_data, year=None):
         user = get_object_or_404(CustomUser, id=seller_id)
+        
+        # Əgər year göndərilməyibsə, cari ili istifadə et
+        if year is None:
+            year = datetime.now().year
+        else:
+            year = int(year)
+        
+        # ================== AYLIQ DİNAMİKA (filter_data = "A") ==================
         if filter_data == "A":
             months = ["Yanvar", "Fevral", "Mart", "Aprel", "May", "İyun", "İyul", "Avqust", "Sentyabr", "Oktyabr", "Noyabr", "Dekabr"]
             total_sale_amounts = []
+            
             if user.is_superuser:
                 for i in range(len(months)):
-                    year = datetime.datetime.now().year
-                   
                     sales = Sale.objects.filter(
-                        datetime__date__month = i + 1,
-                        datetime__date__year = year,
-                        status = "S"
+                        datetime__year=year,
+                        datetime__month=i + 1,
+                        status="S"
                     )
-                    total_sale_amount = sum([sale.price * sale.amount for sale in sales])
-                    total_sale_amounts.append(total_sale_amount)
+                    total_sale_amount = sum([self._get_sale_total_value(sale) for sale in sales])
+                    total_sale_amounts.append(float(total_sale_amount))
+            
             elif user.is_staff:
                 for i in range(len(months)):
-                    year = datetime.datetime.now().year
-                    
                     sales = Sale.objects.filter(
-                        seller = user,
-                        datetime__date__month = i + 1,
-                        datetime__date__year = year,
-                        status = "S"
+                        seller=user,
+                        datetime__year=year,
+                        datetime__month=i + 1,
+                        status="S"
                     )
-                    total_sale_amount = sum([sale.price * sale.amount for sale in sales])
-                    total_sale_amounts.append(total_sale_amount)
+                    total_sale_amount = sum([self._get_sale_total_value(sale) for sale in sales])
+                    total_sale_amounts.append(float(total_sale_amount))
+            
             else:
                 for i in range(len(months)):
-                    year = datetime.datetime.now().year
-                    # if brand_id:
-                    #     sales = Sale.objects.filter(
-                    #         seller = user,
-                    #         product__brand__id = brand_id,
-                    #         datetime__date__month = i + 1,
-                    #         datetime__date__year = year,
-                    #         status = "S"
-                    #     )
                     sales = Sale.objects.filter(
-                        customer = user,
-                        datetime__date__month = i + 1,
-                        datetime__date__year = year,
-                        status = "S"
+                        customer=user,
+                        datetime__year=year,
+                        datetime__month=i + 1,
+                        status="S"
                     )
-                    total_sale_amount = sum([sale.price * sale.amount for sale in sales])
-                    total_sale_amounts.append(total_sale_amount)
+                    total_sale_amount = sum([self._get_sale_total_value(sale) for sale in sales])
+                    total_sale_amounts.append(float(total_sale_amount))
+            
             response_data = {
                 month: amount for (month, amount) in zip(months, total_sale_amounts)
             }
             return Response(response_data, status=status.HTTP_200_OK)
+        
+        # ================== İLLİK DİNAMİKA (filter_data = "I") ==================
         elif filter_data == "I":
             if user.is_superuser:
-                all_sale_years = [sale.datetime.year for sale in Sale.objects.all()]
-                all_sale_years = list(set(all_sale_years))
-                all_sale_years.sort()
+                # Bütün satışların illərini tap
+                all_sale_years = Sale.objects.filter(status="S").dates('datetime', 'year')
+                all_sale_years = [d.year for d in all_sale_years]
+                
+                if not all_sale_years:
+                    all_sale_years = [year]  # Heç bir məlumat yoxdursa, cari ili göstər
+                
                 total_sale_amounts = []
-                for year in all_sale_years:
-                   
+                for y in all_sale_years:
                     sales = Sale.objects.filter(
-                        datetime__date__year = year,
-                        status = "S"
+                        datetime__year=y,
+                        status="S"
                     )
-                    total_sale_amount = sum([sale.price * sale.amount for sale in sales])
-                    total_sale_amounts.append(total_sale_amount)
+                    total_sale_amount = sum([self._get_sale_total_value(sale) for sale in sales])
+                    total_sale_amounts.append(float(total_sale_amount))
+            
             else:
-                all_sale_years = [sale.datetime.year for sale in Sale.objects.filter(seller=user)]
-                all_sale_years = list(set(all_sale_years))
-                all_sale_years.sort()
+                all_sale_years = Sale.objects.filter(seller=user, status="S").dates('datetime', 'year')
+                all_sale_years = [d.year for d in all_sale_years]
+                
+                if not all_sale_years:
+                    all_sale_years = [year]
+                
                 total_sale_amounts = []
-                for year in all_sale_years:
-                   
+                for y in all_sale_years:
                     sales = Sale.objects.filter(
-                        seller = user,
-                        datetime__date__year = year,
-                        status = "S"
+                        seller=user,
+                        datetime__year=y,
+                        status="S"
                     )
-                    total_sale_amount = sum([sale.price * sale.amount for sale in sales])
-                    total_sale_amounts.append(total_sale_amount)
+                    total_sale_amount = sum([self._get_sale_total_value(sale) for sale in sales])
+                    total_sale_amounts.append(float(total_sale_amount))
+            
             response_data = {
-                year: amount for (year, amount) in zip(all_sale_years, total_sale_amounts)
+                str(y): amount for (y, amount) in zip(all_sale_years, total_sale_amounts)
             }
-            return Response(response_data, status = status.HTTP_200_OK)
-        else:
-            response_data = {
-                "errors": "Göndərilən məlumat doğru deyil."
-            }
-            return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
+            return Response(response_data, status=status.HTTP_200_OK)
         
+        else:
+            return Response(
+                {"errors": "Göndərilən məlumat doğru deyil. 'A' (aylıq) və ya 'I' (illik) olmalıdır."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+
 # class MostInDebtedCustomerAPIView(APIView):
 #     def get(self, request):
 #         customers = CustomUser.objects.all()

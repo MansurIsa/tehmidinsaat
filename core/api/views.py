@@ -17,7 +17,7 @@ from core.api.serializers import (
 )
 from django.shortcuts import get_object_or_404
 import json
-from django.db.models import F, Subquery
+from django.db.models import F, DecimalField, Subquery
 
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -96,19 +96,44 @@ class ShortProductListAPIView(ListAPIView):
     serializer_class = ProductListSerializer
     pagination_class = ShortProductCustomPagination
     filter_backends = [filters.SearchFilter]
-    search_fields = ["name",  "category__name", "articles__name"]
+    search_fields = ["name", "category__name", "articles__name"]
 
     def get_queryset(self):
-        # return Product.objects.select_related("brand").prefetch_related("articles").order_by("-updated_at")
         return Product.objects.prefetch_related("articles").annotate(
-                stock_status=Case(
-                    When(amount__gt=20, then=Value(1)),   # stock_in
-                    When(amount__gt=0, then=Value(2)),    # stock_out
-                    When(amount=0, then=Value(3)),        # out of stock
-                    output_field=IntegerField(),
-                )
-            ).order_by("stock_status", "-updated_at")
-
+            stock_status=Case(
+                When(amount__gt=20, then=Value(1)),   # stock_in
+                When(amount__gt=0, then=Value(2)),    # stock_out
+                When(amount=0, then=Value(3)),        # out of stock
+                output_field=IntegerField(),
+            ),
+            # Ümumi çəki/uzunluq (annotasiya olaraq)
+            total_measure=Case(
+                When(
+                    unit="piece",
+                    unit_weight__isnull=False,
+                    then=F("amount") * F("unit_weight")
+                ),
+                When(
+                    unit="piece",
+                    unit_length__isnull=False,
+                    then=F("amount") * F("unit_length")
+                ),
+                When(
+                    unit="piece",
+                    then=F("amount")
+                ),
+                When(
+                    unit="kg",
+                    then=F("amount")
+                ),
+                When(
+                    unit="metre",
+                    then=F("amount")
+                ),
+                default=Value(0, output_field=DecimalField()),
+                output_field=DecimalField()
+            )
+        ).order_by("stock_status", "-updated_at")
 class ProductListAPIView(ListAPIView):
     queryset = Product.objects.all()
     serializer_class = ProductSerializer
@@ -148,18 +173,27 @@ class ProductCreateAPIView(CreateAPIView):
     def create(self, request, *args, **kwargs):
         unit = request.data.get("unit", "piece")
         
-        # Əgər unit 'kg' və ya 'metre' deyilsə, 'piece' təyin et
+        # Əgər unit 'piece' deyilsə, 'piece' təyin et
         if unit not in ['piece', 'kg', 'metre']:
             unit = 'piece'
+        
         product_data = {
             "name": request.data.get("name"),
-            # "degree": request.data.get("degree"),
             "image": request.data.get("image"),
             "category": request.data.get("category"),
             "unit": unit,
-            # "brand": request.data.get("brand"),
-            # "store": request.data.get("store"),
         }
+        
+        # YENİ: unit_weight və unit_length sahələrini əlavə et
+        # Yalnız unit 'piece' olduqda və dəyər varsa əlavə et
+        if unit == "piece":
+            unit_weight = request.data.get("unit_weight")
+            unit_length = request.data.get("unit_length")
+            
+            if unit_weight and unit_weight != '':
+                product_data["unit_weight"] = Decimal(str(unit_weight))
+            if unit_length and unit_length != '':
+                product_data["unit_length"] = Decimal(str(unit_length))
 
         articles_data = {
             "articles": request.data.get("articles")
@@ -168,12 +202,15 @@ class ProductCreateAPIView(CreateAPIView):
             "titles": request.data.get("titles"),
             "contents": request.data.get("contents")
         }
+        
+        # Articles JSON parse
         if isinstance(articles_data["articles"], str):
             articles = articles_data["articles"].replace('\'', '"')
             articles = json.loads(articles)
         else:
             articles = articles_data["articles"]
 
+        # Abouts JSON parse
         if isinstance(abouts_data["titles"], str) and isinstance(abouts_data["contents"], str):
             titles = abouts_data["titles"].replace('\'', '"')
             titles = json.loads(titles)
@@ -188,28 +225,31 @@ class ProductCreateAPIView(CreateAPIView):
         if serializer.is_valid():
             product = serializer.save()
             response_data = {}
+            
+            # Articles əlavə et
             if articles:
                 for article_name in articles:
-                    # if Article.objects.filter(name=article_name, product=product, product__store=product.store).exists():
-                    #     response_data["errors"] = f"{article_name} artıq mövcuddur."
                     if Article.objects.filter(name=article_name).exclude(product__name=product.name).exists():
                         response_data["errors"] = f"Artikl '{article_name}' artıq mövcuddur."
                     else:
                         Article.objects.create(
-                            name = article_name,
-                            product = product
+                            name=article_name,
+                            product=product
                         )
+            
+            # Abouts əlavə et
             if titles and contents:
                 for i in range(len(titles)):
                     ProductAbout.objects.create(
-                        product = product,
-                        title = titles[i],
-                        content = contents[i]
+                        product=product,
+                        title=titles[i],
+                        content=contents[i]
                     )
+            
             response_data["message"] = "Məhsul əlavə edildi."
             return Response(response_data, status=status.HTTP_201_CREATED)
+        
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
 # class ProductCreateAPIView(CreateAPIView):
 #     queryset = Product.objects.all()
 #     serializer_class = ProductCreateSerializer
@@ -228,6 +268,42 @@ class ProductRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
         instance = self.get_object()
         data = request.data.copy()
 
+        # YENİ: unit_weight və unit_length sahələrini emal et
+        unit = data.get("unit", instance.unit)
+        
+        # unit 'piece' deyilsə, unit_weight və unit_length-i təmizlə
+        if unit != "piece":
+            data["unit_weight"] = None
+            data["unit_length"] = None
+        else:
+            # unit 'piece' dirsə, göndərilən dəyərləri yoxla
+            unit_weight = data.get("unit_weight")
+            unit_length = data.get("unit_length")
+            
+            # Boş string-ləri None-a çevir
+            if unit_weight == '' or unit_weight is None:
+                data["unit_weight"] = None
+            else:
+                try:
+                    data["unit_weight"] = Decimal(str(unit_weight))
+                except:
+                    data["unit_weight"] = None
+            
+            if unit_length == '' or unit_length is None:
+                data["unit_length"] = None
+            else:
+                try:
+                    data["unit_length"] = Decimal(str(unit_length))
+                except:
+                    data["unit_length"] = None
+            
+            # Hər ikisi birdən ola bilməz
+            if data.get("unit_weight") and data.get("unit_length"):
+                return Response(
+                    {"error": "Bir məhsul həm çəki, həm də uzunluq ilə təyin edilə bilməz."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
         articles = data.pop("articles", None)
         articles = str(articles) if articles else articles
         article_ids = data.pop("article_ids", None)
@@ -235,10 +311,11 @@ class ProductRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
         titles = data.pop("titles", None)
         titles = str(titles) if titles else titles
         contents = data.pop("contents", None)
-        contents = str(contents) if contents else titles
+        contents = str(contents) if contents else contents
         about_ids = data.pop("about_ids", None)
         about_ids = str(about_ids) if about_ids else about_ids
 
+        # JSON parse (əvvəlki kimi)
         if isinstance(articles, str):
             try:
                 articles = articles.replace('"', '\\"')
@@ -285,13 +362,12 @@ class ProductRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
         serializer = self.get_serializer(instance, data=data, partial=True)
         if serializer.is_valid():
             product = serializer.save()
-            if(hasattr(product, "stock")):
-                product.stock.amount = product.amount
-                product.stock.save()
-
+            
+            # Articles emalı (əvvəlki kimi)
             article_ids = article_ids if article_ids else []
             articles = articles if articles else []
             response_data = {}
+            
             if articles:
                 if article_ids:
                     for i in range(len(article_ids)):
@@ -303,7 +379,6 @@ class ProductRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                             response_data["errors"] = f"Artikl '{product_article.name}' artıq mövcuddur."
                         product_article.save()
                 if len(articles) > len(article_ids):
-                    # 0 1 2   0 1 2 3 4 5
                     for i in range(len(article_ids), len(articles)):
                         if Article.objects.filter(name=articles[i], product__name=product.name).exists():
                             response_data["errors"] = f"Artikl '{articles[i]}' artıq mövcuddur."
@@ -311,12 +386,15 @@ class ProductRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                             response_data["errors"] = f"Artikl '{articles[i]}' artıq mövcuddur."
                         else:
                             Article.objects.create(
-                                name = articles[i],
-                                product = instance
+                                name=articles[i],
+                                product=instance
                             )
+            
+            # Abouts emalı (əvvəlki kimi)
             about_ids = about_ids if about_ids else []
             contents = contents if contents else []
             titles = titles if titles else []
+            
             if titles and contents and len(titles) == len(contents):
                 if about_ids:
                     for i in range(len(about_ids)):
@@ -327,15 +405,15 @@ class ProductRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                 if len(titles) > len(about_ids):
                     for i in range(len(about_ids), len(titles)):
                         ProductAbout.objects.create(
-                            product = instance,
-                            title = titles[i],
-                            content = contents[i]
+                            product=instance,
+                            title=titles[i],
+                            content=contents[i]
                         )
+            
             response_data["data"] = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
 
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-            
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)            
 
 class ArticleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
     queryset = Article.objects.all()
@@ -494,3 +572,51 @@ class WantedProductCreateAPIView(CreateAPIView):
     queryset = WantedProduct.objects.all()
     serializer_class = WantedProductCreateSerializer
     permission_classes = (IsAuthenticated,)
+
+
+# core/api/views.py faylının sonuna əlavə edin
+
+class TotalCustomerDebtAPIView(APIView):
+    """
+    Bütün müştərilərin borclarının cəmini qaytarır
+    """
+    permission_classes = [IsAdminUser]
+    
+    def get(self, request):
+        customers = CustomUser.objects.prefetch_related(
+            "customer_sales",
+            "payments",
+            "supplier_purchases",
+            "supplier_payments"
+        )
+        
+        total_debt = Decimal('0.00')
+        customer_details = []
+        
+        for customer in customers:
+            total_sales = sum(
+                s.price * s.amount for s in customer.customer_sales.all() if s.status == "S"
+            )
+            total_m_purchases = sum(
+                p.price * p.amount for p in customer.supplier_purchases.all() 
+                if p.status == "A" and p.purchaselist.currency == "M"
+            )
+            total_payments = sum(p.amount for p in customer.payments.all())
+            total_supplier_payments = sum(p.amount for p in customer.supplier_payments.filter(currency="M"))
+            
+            debt = total_sales - total_payments - total_m_purchases + total_supplier_payments
+            
+            if debt > 0:
+                total_debt += debt
+                customer_details.append({
+                    "username": customer.username,
+                    "debt": float(debt),
+                    "phone_number": customer.phone_number,
+                    "id": customer.id
+                })
+        
+        return Response({
+            'total_customer_debt': float(total_debt),
+            'total_customers_with_debt': len(customer_details),
+            'customers': customer_details
+        }, status=status.HTTP_200_OK)

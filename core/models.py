@@ -101,26 +101,35 @@ class Product(models.Model):
     )
     name = models.CharField("Ad", max_length=256)
     image = models.ImageField("Şəkil", upload_to="product_imgs/", blank=True, null=True)
-    # degree = models.CharField("Dərəcə", max_length=50, blank=True, null=True)
     cost_price = models.DecimalField("Maya dəyəri", max_digits=10, decimal_places=2, default=Decimal("0.00"))
     purchase_price = models.DecimalField("Alış qiyməti", max_digits=10, decimal_places=2, default=Decimal("0.00"))
     currency = models.CharField("Valyuta", max_length=1, default='M')
     price = models.DecimalField("Satış qiyməti", max_digits=10, decimal_places=2, default=Decimal("0.00"))
     discount_price = models.DecimalField("Endirimli qiyməti", max_digits=10, decimal_places=2, blank=True, null=True)
     category = models.ForeignKey(ProductCategory, verbose_name="Kateqoriya", on_delete=models.SET_NULL, related_name="category_products", blank=True, null=True)
-    # brand = models.ForeignKey(Brand, verbose_name="Marka", on_delete=models.SET_NULL, related_name="brand_products", blank=True, null=True)
-    # store = models.ForeignKey(Store, verbose_name="Brend", on_delete=models.SET_NULL, related_name="store_products", blank=True, null=True)
     unit = models.CharField(
         "Ölçü vahidi", max_length=10, choices=UNITS, default="piece"
     )
-    # amount = models.DecimalField(
-    #     "Miqdar",
-    #     max_digits=10,
-    #     decimal_places=2,
-    #     default=Decimal("0.00")
-    # )
     amount = models.DecimalField(
         "Miqdar", max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
+    # Əgər məhsul 'piece' vahidindədirsə və daxilində çəki/ölçü varsa
+    # Məsələn: 1 ədəd = 20 kq
+    unit_weight = models.DecimalField(
+        "Ədədin çəkisi (kq)", 
+        max_digits=10, 
+        decimal_places=2, 
+        blank=True, 
+        null=True,
+        help_text="Yalnız 'piece' vahidi üçün: 1 ədədin neçə kq olduğu"
+    )
+    unit_length = models.DecimalField(
+        "Ədədin uzunluğu (metr)", 
+        max_digits=10, 
+        decimal_places=2, 
+        blank=True, 
+        null=True,
+        help_text="Yalnız 'piece' vahidi üçün: 1 ədədin neçə metr olduğu"
     )
     updated_at = models.DateTimeField(auto_now=True)
     updated_at_purchase_time = models.DateTimeField("Alış yenilənmə tarixi", default=timezone.now)
@@ -129,22 +138,52 @@ class Product(models.Model):
         verbose_name = "məhsul"
         verbose_name_plural = "Məhsullar"
         ordering = ("-id",)
-        # constraints = [
-        #     models.UniqueConstraint(fields=['name', 'store'], name='unique_product_per_brand')
-        # ]
 
     @property
     def full_name(self):
         return self.name 
     
     def clean(self):
+        # Ədəd üçün miqdar tam ədəd olmalıdır
         if self.unit == "piece" and self.amount != self.amount.to_integral_value():
             raise ValidationError({
                 "amount": "Ədəd üçün miqdar tam ədəd olmalıdır."
             })
+        
+        # unit 'piece' dirsə, unit_weight və unit_length yoxlanışı
+        if self.unit == "piece":
+            # Hər ikisi birdən ola bilməz
+            if self.unit_weight and self.unit_length:
+                raise ValidationError({
+                    "unit_weight": "Bir məhsul həm çəki, həm də uzunluq ilə təyin edilə bilməz."
+                })
+            # Hər ikisi də boş ola bilər (araba kimi məhsullar)
+        else:
+            # kg və metre üçün unit_weight və unit_length istifadə edilmir
+            if self.unit_weight:
+                raise ValidationError({
+                    "unit_weight": "Yalnız 'Ədəd' vahidi üçün çəki təyin edilə bilər."
+                })
+            if self.unit_length:
+                raise ValidationError({
+                    "unit_length": "Yalnız 'Ədəd' vahidi üçün uzunluq təyin edilə bilər."
+                })    
     def __str__(self):
         return self.name
     
+    @property
+    def total_weight_kg(self):
+        """Məhsulun ümumi çəkisini kq ilə qaytarır (əgər varsa)"""
+        if self.unit == "piece" and self.unit_weight:
+            return self.amount * self.unit_weight
+        return None
+    
+    @property
+    def total_length_metre(self):
+        """Məhsulun ümumi uzunluğunu metr ilə qaytarır (əgər varsa)"""
+        if self.unit == "piece" and self.unit_length:
+            return self.amount * self.unit_length
+        return None 
 class ProductAbout(models.Model):
     product = models.ForeignKey(Product, verbose_name="Məhsul", on_delete=models.CASCADE, related_name="product_abouts")
     title = models.CharField("Başlıq", max_length=200)

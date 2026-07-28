@@ -34,4 +34,5 @@ urlpatterns = [
     path("article-retrieve-update-delete/<int:id>/", views.ArticleRetrieveUpdateDestroyAPIView.as_view()),
     path("order-create/", views.OrderCreateAPIView.as_view()),
     path("wanted-product-create/", views.WantedProductCreateAPIView.as_view()),
+    path('total-customer-debt/', views.TotalCustomerDebtAPIView.as_view()),
 ]

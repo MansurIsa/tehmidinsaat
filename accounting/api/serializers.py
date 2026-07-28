@@ -1,6 +1,9 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 from accounting.models import PurchaseList, Purchase, Stock, SaleList, Sale, Payment, ProductAction, CustomerAction, ReturnBack, Expense, SupplierPayment, CustomerActionList
 from core.api.serializers import ProductSerializer, CustomUserSerializer
+from core.models import Product
 
 class PurchaseListSerializer(serializers.ModelSerializer):
     supplier = serializers.SerializerMethodField()
@@ -11,20 +14,48 @@ class PurchaseListSerializer(serializers.ModelSerializer):
     discount_price = serializers.SerializerMethodField()
     status = serializers.SerializerMethodField()
     date = serializers.SerializerMethodField()
+    currency = serializers.SerializerMethodField()
 
     class Meta:
         model = PurchaseList
         fields = "__all__"    
 
-    def _get_total(self, obj, attr_name):
+    def _get_unit_multiplier(self, product, amount):
+        """
+        Məhsulun vahidinə görə çarpanı hesablayır
+        - Əgər unit 'piece' və unit_weight varsa: amount * unit_weight
+        - Əgər unit 'piece' və unit_length varsa: amount * unit_length
+        - Əgər unit 'kg' və ya 'metre' dirsə: amount (1)
+        """
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return amount * product.unit_weight
+            elif product.unit_length:
+                return amount * product.unit_length
+        # kg və metre üçün çarpan 1-dir
+        return amount
+
+    def _get_total_value(self, obj, attr_name):
+        """
+        Verilən attribute üçün ümumi dəyəri hesablayır
+        attr_name: 'purchase_price', 'cost_price', 'price', 'discount_price'
+        """
         purchases = obj.purchaselist_purchases.all()
         total = 0
 
         for purchase in purchases:
             product = purchase.product
             if product:
+                # Məhsulun həmin attribute dəyərini al
                 value = getattr(product, attr_name, 0) or 0
-                total += value * purchase.amount
+                # Miqdarı al
+                amount = purchase.amount or 0
+                
+                # Vahidə görə çarpanı hesabla
+                multiplier = self._get_unit_multiplier(product, amount)
+                
+                # Ümumi dəyər = qiymət * çarpan
+                total += value * multiplier
 
         return total
 
@@ -32,24 +63,26 @@ class PurchaseListSerializer(serializers.ModelSerializer):
         if obj.purchaselist_purchases.exists():
             supplier = obj.purchaselist_purchases.first().supplier
             return supplier.username
-            # return CustomUserSerializer(instance=supplier).data
         return None
     
     def get_amount(self, obj):
         return sum([purchase.amount for purchase in obj.purchaselist_purchases.all()])
     
     def get_purchase_price(self, obj):
-        purchases = obj.purchaselist_purchases.all()
-        return sum(getattr(purchase, "price", 0) * purchase.amount for purchase in purchases)
+        """Alış qiyməti - amount * vahid çarpanı ilə"""
+        return self._get_total_value(obj, "purchase_price")
 
     def get_cost_price(self, obj):
-        return self._get_total(obj, "cost_price")
+        """Maya dəyəri - amount * vahid çarpanı ilə"""
+        return self._get_total_value(obj, "cost_price")
 
     def get_price(self, obj):
-        return self._get_total(obj, "price")
+        """Satış qiyməti - amount * vahid çarpanı ilə"""
+        return self._get_total_value(obj, "price")
 
     def get_discount_price(self, obj):
-        return self._get_total(obj, "discount_price")
+        """Endirimli qiymət - amount * vahid çarpanı ilə"""
+        return self._get_total_value(obj, "discount_price")
     
     def get_status(self, obj):
         if obj.purchaselist_purchases.exists():
@@ -61,6 +94,8 @@ class PurchaseListSerializer(serializers.ModelSerializer):
             return obj.purchaselist_purchases.first().date
         return None
     
+    def get_currency(self, obj):
+        return obj.currency    
 class PurchaseCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Purchase
@@ -77,6 +112,46 @@ class PurchaseListRetrieveSerializer(serializers.ModelSerializer):
     class Meta:
         model = PurchaseList
         fields = "__all__"
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        
+        # Hər bir purchase üçün əlavə məlumatlar
+        purchases_data = []
+        for purchase in instance.purchaselist_purchases.all():
+            product = purchase.product
+            amount = purchase.amount or 0
+            
+            # Çarpanı hesabla
+            if product.unit == 'piece' and product.unit_weight:
+                multiplier = amount * product.unit_weight
+                unit_label = f"{product.unit_weight} kq/ədəd"
+            elif product.unit == 'piece' and product.unit_length:
+                multiplier = amount * product.unit_length
+                unit_label = f"{product.unit_length} m/ədəd"
+            else:
+                multiplier = amount
+                unit_label = product.unit if product.unit else 'ədəd'
+            
+            purchases_data.append({
+                'id': purchase.id,
+                'product': {
+                    'id': product.id,
+                    'name': product.name,
+                    'unit': product.unit,
+                    'unit_weight': product.unit_weight,
+                    'unit_length': product.unit_length,
+                },
+                'amount': amount,
+                'multiplier': multiplier,  # Ümumi miqdar (kq, m, və ya ədəd)
+                'unit_label': unit_label,
+                'price_per_unit': purchase.price,  # 1 vahidin qiyməti
+                'total_price': purchase.price * multiplier,  # Ümumi qiymət
+                'date': purchase.date,
+                'status': purchase.status,
+            })
+        
+        data['purchases_detail'] = purchases_data
+        return data
 
 class PurchaseListUpdateSerializer(serializers.Serializer):
     supplier_id = serializers.IntegerField(required=False)
@@ -112,28 +187,145 @@ class SaleListSerializer(serializers.ModelSerializer):
     total_amount = serializers.SerializerMethodField()
     sale_datetime = serializers.SerializerMethodField()
     sale_status = serializers.SerializerMethodField()
+    
+    # Yeni sahələr
+    total_measure = serializers.SerializerMethodField()
+    measure_unit = serializers.SerializerMethodField()
 
     class Meta:
         model = SaleList
-        fields = ["id", "customer_id", "customer", "seller", "total_amount", "sale_datetime", "sale_status"]
+        fields = ["id", "customer_id", "customer", "seller", "total_amount", "total_measure", "measure_unit", "sale_datetime", "sale_status"]
+
+    # ================== KÖMƏKÇİ FUNKSİYALAR ==================
+    
+    def _get_multiplier(self, product):
+        """
+        Məhsulun vahidinə görə çarpanı qaytarır
+        - unit='piece' və unit_weight varsa: unit_weight
+        - unit='piece' və unit_length varsa: unit_length
+        - unit='piece' və heç biri yoxdursa: 1
+        - unit='kg' və ya 'metre': 1
+        """
+        if not product:
+            return 1
+        
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return float(product.unit_weight)
+            if product.unit_length:
+                return float(product.unit_length)
+            return 1
+        return 1
+
+    def _get_sale_total_value(self, sale):
+        """
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        """
+        if not sale or not sale.product:
+            return 0
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = float(sale.amount) if sale.amount else 0
+        price = float(sale.price) if sale.price else 0
+        
+        return multiplier * amount * price
+
+    def _get_sale_total_measure(self, sale):
+        """
+        Bir satışın ümumi çəkisini/uzunluğunu hesablayır
+        """
+        if not sale or not sale.product:
+            return 0
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = float(sale.amount) if sale.amount else 0
+        
+        return multiplier * amount
+
+    def _get_measure_unit(self, product):
+        """
+        Ölçü vahidini qaytarır
+        """
+        if not product:
+            return '-'
+        
+        if product.unit == 'kg':
+            return 'kq'
+        if product.unit == 'metre':
+            return 'm'
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return 'kq'
+            if product.unit_length:
+                return 'm'
+            return 'əd.'
+        return '-'
+
+    # ================== GETTER METODLARI ==================
 
     def get_customer_id(self, obj):
-        return obj.salelist_sales.first().customer.id if obj.salelist_sales.exists() else None
+        if obj.salelist_sales.exists():
+            return obj.salelist_sales.first().customer.id
+        return None
 
     def get_customer(self, obj):
-        return obj.salelist_sales.first().customer.username if obj.salelist_sales.exists() else None
+        if obj.salelist_sales.exists():
+            return obj.salelist_sales.first().customer.username
+        return None
     
     def get_seller(self, obj):
-        return obj.salelist_sales.first().seller.username if obj.salelist_sales.exists() else None
+        if obj.salelist_sales.exists():
+            return obj.salelist_sales.first().seller.username
+        return None
     
     def get_total_amount(self, obj):
-        return sum([sale.price * sale.amount for sale in obj.salelist_sales.all()])
+        """
+        Ümumi məbləğ - bütün satışların cəmi (vahid * miqdar * qiymət)
+        """
+        total = 0
+        for sale in obj.salelist_sales.filter(status="S"):
+            total += self._get_sale_total_value(sale)
+        return round(total, 2)
+    
+    def get_total_measure(self, obj):
+        """
+        Ümumi çəki/uzunluq - bütün satışların cəmi
+        """
+        total = 0
+        for sale in obj.salelist_sales.filter(status="S"):
+            total += self._get_sale_total_measure(sale)
+        return round(total, 2)
+    
+    def get_measure_unit(self, obj):
+        """
+        Ölçü vahidini qaytarır (əgər bütün məhsullar eyni vahiddədirsə)
+        """
+        sales = obj.salelist_sales.filter(status="S")
+        if not sales.exists():
+            return '-'
+        
+        # Bütün məhsulların vahidlərini yığ
+        units = []
+        for sale in sales:
+            if sale.product:
+                units.append(self._get_measure_unit(sale.product))
+        
+        # Əgər bütün vahidlər eynidirsə, həmin vahidi qaytar
+        if units and all(u == units[0] for u in units):
+            return units[0]
+        
+        # Fərqli vahidlər varsa, 'ümumi' qaytar
+        return 'ümumi'
     
     def get_sale_datetime(self, obj):
-        return obj.salelist_sales.first().datetime if obj.salelist_sales.exists() else None
+        if obj.salelist_sales.exists():
+            return obj.salelist_sales.first().datetime
+        return None
     
     def get_sale_status(self, obj):
-        return obj.salelist_sales.first().status if obj.salelist_sales.exists() else None
+        if obj.salelist_sales.exists():
+            return obj.salelist_sales.first().status
+        return None
     
 # class ShortSaleSerializer(serializers.ModelSerializer):
 #     sale = serializers.SerializerMethodField()
@@ -147,19 +339,77 @@ class SaleListSerializer(serializers.ModelSerializer):
 
 class ShortSaleSerializer(serializers.ModelSerializer):
     sale = serializers.CharField(source="sale_text")
+    total_value = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
+    total_measure = serializers.DecimalField(max_digits=15, decimal_places=2, read_only=True)
+    unit_display = serializers.CharField(read_only=True)
 
     class Meta:
         model = Sale
-        fields = ("id", "sale")
+        fields = ("id", "sale", "total_value", "total_measure", "unit_display")
 
 class SaleSerializer(serializers.ModelSerializer):
     seller = CustomUserSerializer()
     customer = CustomUserSerializer()
     product = ProductSerializer()
+    
+    # Yeni: məhsulun ümumi dəyəri
+    total_value = serializers.SerializerMethodField()
+    total_measure = serializers.SerializerMethodField()
+    unit_display = serializers.SerializerMethodField()
+    
     class Meta:
         model = Sale
         fields = "__all__"
-
+    
+    def _get_multiplier(self, obj):
+        if not obj or not obj.product:
+            return 1
+        
+        if obj.product.unit == 'piece':
+            if obj.product.unit_weight:
+                return float(obj.product.unit_weight)
+            if obj.product.unit_length:
+                return float(obj.product.unit_length)
+            return 1
+        return 1
+    
+    def get_total_value(self, obj):
+        """Ümumi dəyər: multiplier * amount * price"""
+        multiplier = self._get_multiplier(obj)
+        amount = float(obj.amount) if obj.amount else 0
+        price = float(obj.price) if obj.price else 0
+        return round(multiplier * amount * price, 2)
+    
+    def get_total_measure(self, obj):
+        """Ümumi çəki/uzunluq"""
+        if not obj or not obj.product:
+            return None
+        
+        multiplier = self._get_multiplier(obj)
+        amount = float(obj.amount) if obj.amount else 0
+        
+        if obj.product.unit == 'piece' and multiplier > 1:
+            return round(multiplier * amount, 2)
+        if obj.product.unit == 'kg' or obj.product.unit == 'metre':
+            return round(amount, 2)
+        return None
+    
+    def get_unit_display(self, obj):
+        """Vahid göstəricisi"""
+        if not obj or not obj.product:
+            return '-'
+        
+        if obj.product.unit == 'kg':
+            return 'kq'
+        if obj.product.unit == 'metre':
+            return 'm'
+        if obj.product.unit == 'piece':
+            if obj.product.unit_weight:
+                return f"əd. ({obj.product.unit_weight} kq/əd.)"
+            if obj.product.unit_length:
+                return f"əd. ({obj.product.unit_length} m/əd.)"
+            return 'əd.'
+        return '-'
 class SaleListRetrieveSerializer(serializers.ModelSerializer):
     customer = serializers.SerializerMethodField()
     old_debt = serializers.SerializerMethodField()
@@ -173,67 +423,186 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
         model = SaleList
         fields = "__all__"
 
+    # ================== KÖMƏKÇİ FUNKSİYALAR ==================
+    
+    def _get_multiplier(self, product):
+        """
+        Məhsulun vahidinə görə çarpanı qaytarır
+        - unit='piece' və unit_weight varsa: unit_weight
+        - unit='piece' və unit_length varsa: unit_length
+        - unit='piece' və heç biri yoxdursa: 1
+        - unit='kg' və ya 'metre': 1
+        """
+        if not product:
+            return 1
+        
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return float(product.unit_weight)
+            if product.unit_length:
+                return float(product.unit_length)
+            return 1
+        return 1
+
+    def _get_total_value(self, sale):
+        """
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        """
+        if not sale or not sale.product:
+            return 0
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = float(sale.amount) if sale.amount else 0
+        price = float(sale.price) if sale.price else 0
+        
+        return multiplier * amount * price
+
+    def _get_product_cost_value(self, sale):
+        """
+        Bir satışın maya dəyərini hesablayır: multiplier * amount * cost_price
+        """
+        if not sale or not sale.product:
+            return 0
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = float(sale.amount) if sale.amount else 0
+        cost_price = float(sale.product.cost_price) if sale.product.cost_price else 0
+        
+        return multiplier * amount * cost_price
+
+    # ================== GETTER METODLARI ==================
+
     def get_customer(self, obj):
-        return obj.salelist_sales.first().customer.id
+        """Müştəri ID-sini qaytarır"""
+        if obj.salelist_sales.exists():
+            return obj.salelist_sales.first().customer.id
+        return None
 
-    def get_old_debt(self, obj):
-        customer = self.get_customer(obj)
-        old_sales = Sale.objects.filter(customer=customer, status="S", salelist__id__lt=obj.id)
-        purchases = Purchase.objects.filter(supplier=customer, status="A")
-        total_old_price = sum([sale.price * sale.amount for sale in old_sales])
-        total_purchase_price = sum([purchase.price * purchase.amount for purchase in purchases])
-        total_old_debt = total_old_price - self.get_total_paid_amount(obj) - total_purchase_price + self.get_total_supplier_paid_amount(obj)
-        return total_old_debt if total_old_debt > 0 else 0
-
-    def get_new_debt(self, obj):
-        # customer = obj.salelist_sales.first().customer
-        # old_sales = Sale.objects.filter(customer=customer, status="S", salelist__id__lt=obj.id)
-        # total_old_price = sum([sale.price * sale.amount for sale in old_sales])
-        new_sales = Sale.objects.filter(salelist = obj, status="S")
-        total_new_price = sum([sale.price * sale.amount for sale in new_sales])
-        # total_new_debt = total_old_price + total_new_price - self.get_total_paid_amount(obj)
-        # if self.get_old_debt(obj) == 0:
-        #     if total_new_debt > 0:
-        #         return total_new_debt
-        #     return 0
-        return total_new_price
+    def get_customer_obj(self, obj):
+        """Müştəri obyektini qaytarır"""
+        if obj.salelist_sales.exists():
+            return obj.salelist_sales.first().customer
+        return None
 
     def get_total_paid_amount(self, obj):
-        # customer = obj.salelist_sales.first().customer
-        customer = self.get_customer(obj)
-        payments = Payment.objects.filter(customer = customer)
-        return sum([payment.amount for payment in payments])
-    
+        """Müştərinin ümumi ödədiyi məbləğ"""
+        customer = self.get_customer_obj(obj)
+        if not customer:
+            return 0
+        
+        payments = Payment.objects.filter(customer=customer)
+        return sum(float(payment.amount) for payment in payments)
+
     def get_total_supplier_paid_amount(self, obj):
-        customer = self.get_customer(obj)
-        payments = SupplierPayment.objects.filter(supplier = customer)
-        return sum([payment.amount for payment in payments])
-    
+        """Tədarükçüyə ödənilən ümumi məbləğ"""
+        customer = self.get_customer_obj(obj)
+        if not customer:
+            return 0
+        
+        payments = SupplierPayment.objects.filter(supplier=customer, currency="M")
+        return sum(float(payment.amount) for payment in payments)
+
+    def get_total_sales_amount(self, customer, before_id=None):
+        """
+        Müştərinin ümumi satış məbləği (status='S')
+        before_id varsa, həmin ID-dən əvvəlkilər
+        """
+        sales = Sale.objects.filter(customer=customer, status="S")
+        if before_id:
+            sales = sales.filter(id__lt=before_id)
+        
+        total = 0
+        for sale in sales:
+            total += self._get_total_value(sale)
+        return total
+
+    def get_total_purchase_amount(self, customer):
+        """Müştərinin ümumi alış məbləği (status='A', currency='M')"""
+        purchases = Purchase.objects.filter(
+            supplier=customer, 
+            status="A", 
+            purchaselist__currency="M"
+        )
+        
+        total = 0
+        for purchase in purchases:
+            if purchase.product:
+                multiplier = self._get_multiplier(purchase.product)
+                amount = float(purchase.amount) if purchase.amount else 0
+                price = float(purchase.price) if purchase.price else 0
+                total += multiplier * amount * price
+        return total
+
+    # ================== SERIALIZER METODLARI ==================
+
+    def get_old_debt(self, obj):
+        """
+        Köhnə borc - cari satışdan əvvəlki borc
+        """
+        customer = self.get_customer_obj(obj)
+        if not customer:
+            return 0
+        
+        # Cari satışdan əvvəlki satışlar
+        old_sales_amount = self.get_total_sales_amount(customer, obj.id)
+        total_purchase_amount = self.get_total_purchase_amount(customer)
+        total_paid = self.get_total_paid_amount(obj)
+        total_supplier_paid = self.get_total_supplier_paid_amount(obj)
+        
+        old_debt = old_sales_amount - total_paid - total_purchase_amount + total_supplier_paid
+        return max(old_debt, 0)
+
+    def get_new_debt(self, obj):
+        """
+        Yeni borc - cari satışın məbləği (vahid * miqdar * qiymət)
+        """
+        total = 0
+        for sale in obj.salelist_sales.filter(status="S"):
+            total += self._get_total_value(sale)
+        return total
+
     def get_paid_amount(self, obj):
-        customer = self.get_customer(obj)
-        old_sales = Sale.objects.filter(customer=customer, status="S", salelist__id__lt=obj.id)
-        total_old_price = sum([sale.price * sale.amount for sale in old_sales])
-        new_sales = Sale.objects.filter(salelist = obj, status="S")
-        total_new_price = sum([sale.price * sale.amount for sale in new_sales])
-        total_payment_amount = sum([payment.amount for payment in Payment.objects.filter(customer = customer)])
-        paid_amount = total_payment_amount - total_old_price
-        if paid_amount < total_new_price:
-            return paid_amount if paid_amount > 0 else 0
-        return total_new_price
+        """
+        Müştərinin ödədiyi məbləğ
+        """
+        customer = self.get_customer_obj(obj)
+        if not customer:
+            return 0
+        
+        old_sales_amount = self.get_total_sales_amount(customer, obj.id)
+        total_paid = self.get_total_paid_amount(obj)
+        
+        paid_amount = total_paid - old_sales_amount
+        return max(paid_amount, 0)
 
     def get_total_debt(self, obj):
-        customer = self.get_customer(obj)
-        sales = Sale.objects.filter(customer=customer, status="S")
-        purchases = Purchase.objects.filter(supplier=customer, status="A")
-        total_sale_price = sum([sale.price * sale.amount for sale in sales])
-        total_purchase_price = sum([purchase.price * purchase.amount for purchase in purchases])
-        return total_sale_price - self.get_total_paid_amount(obj) - total_purchase_price + self.get_total_supplier_paid_amount(obj)
-    
-    def get_total_profit(self, obj):
-        price = sum([sale.price * sale.amount for sale in obj.salelist_sales.filter(status="S")])
-        cost_price = sum([sale.product.cost_price * sale.amount for sale in obj.salelist_sales.filter(status="S")])
-        return price - cost_price
+        """
+        Ümumi borc - bütün satışlar - ödənişlər - alışlar + tədarükçü ödənişləri
+        """
+        customer = self.get_customer_obj(obj)
+        if not customer:
+            return 0
+        
+        total_sales = self.get_total_sales_amount(customer, None)
+        total_purchase = self.get_total_purchase_amount(customer)
+        total_paid = self.get_total_paid_amount(obj)
+        total_supplier_paid = self.get_total_supplier_paid_amount(obj)
+        
+        total_debt = total_sales - total_paid - total_purchase + total_supplier_paid
+        return max(total_debt, 0)
 
+    def get_total_profit(self, obj):
+        """
+        Ümumi gəlir - satış qiyməti - maya dəyəri
+        """
+        total_revenue = 0
+        total_cost = 0
+        
+        for sale in obj.salelist_sales.filter(status="S"):
+            total_revenue += self._get_total_value(sale)
+            total_cost += self._get_product_cost_value(sale)
+        
+        return total_revenue - total_cost
 class SaleListDestroySerializer(serializers.ModelSerializer):
     class Meta:
         model = SaleList
@@ -243,6 +612,8 @@ class SaleCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Sale
         fields = "__all__"
+
+    
 
 class SaleListUpdateSerializer(serializers.Serializer):
     customer_id = serializers.IntegerField(required=False)
@@ -329,7 +700,47 @@ class BulkPurchaseSerializer(serializers.Serializer):
     cost_prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
     prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
     discount_prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
+    # Yeni sahə - vahidlərin siyahısı (hər məhsul üçün)
+    units = serializers.ListField(child=serializers.CharField(), required=False)
+    # Yeni sahə - vahid qiymətləri (1 kq və ya 1 metr üçün)
+    unit_prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), required=False)
 
+    def validate(self, attrs):
+        products = attrs.get('products', [])
+        amounts = attrs.get('amounts', [])
+        units = attrs.get('units', [])
+        
+        # Əgər units göndərilməyibsə, hər məhsulun öz unit-indən istifadə et
+        if not units:
+            units = []
+            for product_id in products:
+                product = Product.objects.get(id=product_id)
+                units.append(product.unit)
+            attrs['units'] = units
+        
+        # units və amounts uzunluqları eyni olmalıdır
+        if len(units) != len(amounts):
+            raise serializers.ValidationError("Units and amounts lengths must be equal")
+        
+        # Hər bir məhsul üçün unit yoxlaması
+        for i, product_id in enumerate(products):
+            product = Product.objects.get(id=product_id)
+            unit = units[i]
+            amount = Decimal(str(amounts[i]))
+            
+            # Məhsulun unit-i ilə göndərilən unit uyğun olmalıdır
+            if unit != product.unit:
+                raise serializers.ValidationError(
+                    f"'{product.name}' məhsulu '{product.unit}' vahidi ilə satılır, siz '{unit}' göndərdiniz."
+                )
+            
+            # Əgər unit 'piece' dirsə, amount tam ədəd olmalıdır
+            if unit == "piece" and amount != amount.to_integral_value():
+                raise serializers.ValidationError(
+                    f"'{product.name}' məhsulu ədədlə satılır, kəsr ədəd daxil edilə bilməz."
+                )
+        
+        return attrs
 
 class BulkSaleSerializer(serializers.Serializer):
     salelist = serializers.IntegerField(required=False)
@@ -339,7 +750,45 @@ class BulkSaleSerializer(serializers.Serializer):
     amounts = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
     datetimes = serializers.ListField(child=serializers.DateTimeField(), allow_empty=False)
     statuses = serializers.ListField(child=serializers.CharField(), allow_empty=False)
+    # Yeni sahə - vahidlərin siyahısı (hər məhsul üçün)
+    units = serializers.ListField(child=serializers.CharField(), required=False)
 
+    def validate(self, attrs):
+        products = attrs.get('products', [])
+        amounts = attrs.get('amounts', [])
+        units = attrs.get('units', [])
+        
+        # Əgər units göndərilməyibsə, hər məhsulun öz unit-indən istifadə et
+        if not units:
+            units = []
+            for product_id in products:
+                product = Product.objects.get(id=product_id)
+                units.append(product.unit)
+            attrs['units'] = units
+        
+        # units və amounts uzunluqları eyni olmalıdır
+        if len(units) != len(amounts):
+            raise serializers.ValidationError("Units and amounts lengths must be equal")
+        
+        # Hər bir məhsul üçün unit yoxlaması
+        for i, product_id in enumerate(products):
+            product = Product.objects.get(id=product_id)
+            unit = units[i]
+            amount = Decimal(str(amounts[i]))
+            
+            # Məhsulun unit-i ilə göndərilən unit uyğun olmalıdır
+            if unit != product.unit:
+                raise serializers.ValidationError(
+                    f"'{product.name}' məhsulu '{product.unit}' vahidi ilə satılır, siz '{unit}' göndərdiniz."
+                )
+            
+            # Əgər unit 'piece' dirsə, amount tam ədəd olmalıdır
+            if unit == "piece" and amount != amount.to_integral_value():
+                raise serializers.ValidationError(
+                    f"'{product.name}' məhsulu ədədlə satılır, kəsr ədəd daxil edilə bilməz."
+                )
+        
+        return attrs
 class ReturnBackSerializer(serializers.ModelSerializer):
     sale = SaleSerializer()
     class Meta:

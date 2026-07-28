@@ -1,5 +1,4 @@
 from decimal import Decimal
-
 from django.db import models
 from core.models import Product, CustomUser
 
@@ -25,6 +24,17 @@ class Purchase(models.Model):
     price = models.DecimalField("Alış qiyməti", max_digits=10, decimal_places=2, default=Decimal("0.00"))
     date = models.DateField("Alış tarixi", blank=True, null=True)
     status = models.CharField("Status", choices=STATUS, max_length=1, default='G')
+    
+    # Yeni sahələr
+    unit = models.CharField("Ölçü vahidi", max_length=10, choices=Product.UNITS, default="piece")
+    unit_price = models.DecimalField(
+        "Vahid qiyməti", 
+        max_digits=10, 
+        decimal_places=2, 
+        blank=True, 
+        null=True,
+        help_text="1 kq və ya 1 metrin qiyməti (əgər varsa)"
+    )
 
     class Meta:
         ordering = ("-id",)
@@ -34,9 +44,28 @@ class Purchase(models.Model):
     def __str__(self):
         return self.product.name
     
+    @property
+    def total_weight_kg(self):
+        """Alınan məhsulun ümumi çəkisi (kq)"""
+        if self.product.unit == "piece" and self.product.unit_weight:
+            return self.amount * self.product.unit_weight
+        elif self.product.unit == "kg":
+            return self.amount
+        return None
+    
+    @property
+    def total_length_metre(self):
+        """Alınan məhsulun ümumi uzunluğu (metr)"""
+        if self.product.unit == "piece" and self.product.unit_length:
+            return self.amount * self.product.unit_length
+        elif self.product.unit == "metre":
+            return self.amount
+        return None    
 class Stock(models.Model):
     product = models.OneToOneField(Product, verbose_name="Məhsul", on_delete=models.CASCADE, related_name="stock")
     amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    batches = models.JSONField(default=list, blank=True)
+    # batches format: [{"amount": 20, "purchase_price": 1.3, "date": "2026-01-01"}, ...]
 
     class Meta:
         ordering = ("-id",)
@@ -46,6 +75,96 @@ class Stock(models.Model):
     def __str__(self):
         return self.product.name
     
+    def add_batch(self, amount, purchase_price, date):
+        """Yeni partiya əlavə et"""
+        if not isinstance(self.batches, list):
+            self.batches = []
+        
+        # Decimal-i float-a çevir
+        amount_float = float(amount) if isinstance(amount, Decimal) else float(amount)
+        price_float = float(purchase_price) if isinstance(purchase_price, Decimal) else float(purchase_price)
+        
+        self.batches.append({
+            "amount": amount_float,
+            "purchase_price": price_float,
+            "date": date.isoformat() if date and hasattr(date, 'isoformat') else str(date)
+        })
+        self.amount = Decimal(str(sum(b["amount"] for b in self.batches)))
+        self.save()
+    
+    def remove_from_batches(self, amount):
+        """FIFO ilə anbardan çıxarış"""
+        if not self.batches:
+            self.batches = []
+            return []
+        
+        amount_float = float(amount) if isinstance(amount, Decimal) else float(amount)
+        remaining = amount_float
+        removed_batches = []
+        new_batches = []
+        
+        for batch in self.batches:
+            if remaining <= 0:
+                new_batches.append(batch)
+                continue
+            
+            batch_amount = float(batch["amount"])
+            if batch_amount <= remaining:
+                remaining -= batch_amount
+                removed_batches.append({
+                    "amount": batch_amount,
+                    "purchase_price": batch["purchase_price"],
+                    "date": batch.get("date")
+                })
+            else:
+                # Partiyanı bölürük
+                removed_batches.append({
+                    "amount": remaining,
+                    "purchase_price": batch["purchase_price"],
+                    "date": batch.get("date")
+                })
+                batch["amount"] = batch_amount - remaining
+                remaining = 0
+                new_batches.append(batch)
+        
+        self.batches = new_batches
+        self.amount = Decimal(str(sum(b["amount"] for b in self.batches)))
+        self.save()
+        
+        return removed_batches
+    
+    def get_fifo_price(self, amount):
+        """FIFO ilə verilən miqdarın orta qiymətini hesabla"""
+        if not self.batches:
+            return 0
+        
+        amount_float = float(amount) if isinstance(amount, Decimal) else float(amount)
+        remaining = amount_float
+        total_cost = 0
+        total_amount = 0
+        
+        for batch in self.batches:
+            if remaining <= 0:
+                break
+            batch_amount = float(batch["amount"])
+            taken = min(batch_amount, remaining)
+            total_cost += taken * float(batch["purchase_price"])
+            total_amount += taken
+            remaining -= taken
+        
+        if total_amount > 0:
+            return total_cost / total_amount
+        return 0
+    
+    def get_total_cost(self):
+        """Anbardakı bütün məhsulların ümumi maya dəyəri"""
+        if not self.batches:
+            return 0
+        total = 0
+        for batch in self.batches:
+            total += float(batch["amount"]) * float(batch["purchase_price"])
+        return total
+
 class SaleList(models.Model):
     class Meta:
         ordering = ("-id",)
@@ -73,6 +192,17 @@ class Sale(models.Model):
     datetime = models.DateTimeField("Tarix və vaxt", blank=True, null=True)
     price = models.DecimalField("Satış qiyməti", max_digits=10, decimal_places=2, blank=True, null=True)
     status = models.CharField("Status", choices=STATUS, max_length=1, default='G')
+    
+    # Yeni sahələr
+    unit = models.CharField("Ölçü vahidi", max_length=10, choices=Product.UNITS, default="piece")
+    unit_price = models.DecimalField(
+        "Vahid qiyməti", 
+        max_digits=10, 
+        decimal_places=2, 
+        blank=True, 
+        null=True,
+        help_text="1 kq və ya 1 metrin qiyməti (əgər varsa)"
+    )
 
     class Meta:
         ordering = ("-id",)
@@ -81,6 +211,24 @@ class Sale(models.Model):
 
     def __str__(self):
         return self.product.name + " | " + self.customer.username
+    
+    @property
+    def total_weight_kg(self):
+        """Satılan məhsulun ümumi çəkisi (kq)"""
+        if self.product.unit == "piece" and self.product.unit_weight:
+            return self.amount * self.product.unit_weight
+        elif self.product.unit == "kg":
+            return self.amount
+        return None
+    
+    @property
+    def total_length_metre(self):
+        """Satılan məhsulun ümumi uzunluğu (metr)"""
+        if self.product.unit == "piece" and self.product.unit_length:
+            return self.amount * self.product.unit_length
+        elif self.product.unit == "metre":
+            return self.amount
+        return None
     
 class Payment(models.Model):
     customer = models.ForeignKey(CustomUser, verbose_name="Müştəri", on_delete=models.CASCADE, related_name="payments")
@@ -192,13 +340,3 @@ class SupplierPayment(models.Model):
 
     def __str__(self):
         return self.supplier.username
-
-
-
-
-"""
-Product --- Purchase
-CustomUser - one --- Sale - many
-Product - one --- Sale - many
-
-"""
