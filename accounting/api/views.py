@@ -1515,18 +1515,18 @@ class PaymentCreateAPIView(CreateAPIView):
 
             total_c_debt = total_c_sale - total_c_payments - total_c_purchases + total_c_supplierpayments
             
-            dt = payment_data["datetime"].split("T")[0]
-            dt_data = dt.split("-")
-
+            # DÜZƏLİŞ: datetime-dən tarix çıxarılması
+            dt = datetime.fromisoformat(payment_data["datetime"])
+            
             customeractionlist = CustomerActionList.objects.create()
 
             CustomerAction.objects.create(
                 customeractionlist=customeractionlist,
                 customer=customer,
-                date=datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))),
-                payment_amount=amount,  # Decimal
-                total_amount=previous_total_amount + amount,  # Decimal + Decimal
-                remaining_amount=total_c_debt,  # Decimal
+                date=dt.date(),  # DÜZƏLİŞ
+                payment_amount=amount,
+                total_amount=previous_total_amount + amount,
+                remaining_amount=total_c_debt,
                 action="Kassaya giriş"
             )
 
@@ -2449,71 +2449,126 @@ from django.db.models import Sum, F, Q, Value, FloatField, Subquery, OuterRef, P
 from django.db.models.functions import Coalesce
 
 class MostInDebtedCustomerAPIView(APIView):
-    def get(self, request):
-        # Annotate ilə borc hesablayırıq
-        # customers = (
-        #     CustomUser.objects
-        #     .annotate(
-        #         total_sales=Coalesce(Sum(F("customer_sales__price") * F("customer_sales__amount"), filter=Q(customer_sales__status="S"), output_field=FloatField()), Value(0.0)),
-        #         total_payments=Coalesce(Sum("payments__amount", output_field=FloatField()), Value(0.0))
-        #     )
-        #     .annotate(debt=F("total_sales") - F("total_payments"))
-        #     .filter(debt__gt=0)
-        #     .order_by("-debt")
-        # )
+    """
+    Ən çox borcu olan müştərilərin siyahısı
+    """
+    
+    def _get_multiplier(self, product):
+        """
+        Məhsulun vahidinə görə çarpanı qaytarır
+        """
+        if not product:
+            return Decimal('1')
         
-        # # Pagination tətbiq edirik
-        # paginator = CustomPagination()
-        # paginated_customers = paginator.paginate_queryset(customers, request)
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return Decimal(str(product.unit_weight))
+            if product.unit_length:
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
 
-        # # Data serialize edirik
-        # customers_data = [
-        #     {
-        #         "name": customer.username,
-        #         "debt": customer.debt if customer.debt else 0,
-        #         "phone_number": customer.phone_number,
-        #     }
-        #     for customer in paginated_customers
-        # ]
+    def _get_sale_total_value(self, sale):
+        """
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        """
+        if not sale or not sale.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        
+        return multiplier * amount * price
 
-        # return paginator.get_paginated_response(customers_data)
+    def _get_purchase_total_value(self, purchase):
+        """
+        Bir alışın ümumi dəyərini hesablayır: multiplier * amount * price
+        """
+        if not purchase or not purchase.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(purchase.product)
+        amount = Decimal(str(purchase.amount)) if purchase.amount else Decimal('0')
+        price = Decimal(str(purchase.price)) if purchase.price else Decimal('0')
+        
+        return multiplier * amount * price
 
-
-        customers = CustomUser.objects.prefetch_related(
-            "customer_sales",
-            "payments"
-        )
-
-        # Python səviyyəsində borc hesablayırıq
+    def get(self, request):
+        # Bütün müştəriləri əldə edirik
+        customers = CustomUser.objects.all()
+        
         customers_with_debt = []
+        total_customer_debt = Decimal('0')  # Ümumi borc cəmi
+        
         for customer in customers:
-            # Statusu "S" olan satışları götürürük
-            total_sales = sum(
-                s.price * s.amount for s in customer.customer_sales.all() if s.status == "S"
+            # 1. Satışlar (status = "S")
+            sales = Sale.objects.filter(customer=customer, status="S")
+            total_sales = Decimal('0')
+            for sale in sales:
+                total_sales += self._get_sale_total_value(sale)
+            
+            # 2. Ödənişlər
+            payments = Payment.objects.filter(customer=customer)
+            total_payments = Decimal('0')
+            for payment in payments:
+                total_payments += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
+            
+            # 3. Alışlar (status = "A" və currency = "M")
+            purchases = Purchase.objects.filter(
+                supplier=customer, 
+                status="A", 
+                purchaselist__currency="M"
             )
-            total_m_purchases = sum(
-                p.price * p.amount for p in customer.supplier_purchases.all() if p.status == "A" and p.purchaselist.currency == "M"
+            total_purchases = Decimal('0')
+            for purchase in purchases:
+                total_purchases += self._get_purchase_total_value(purchase)
+            
+            # 4. Tədarükçü ödənişləri (currency = "M")
+            supplier_payments = SupplierPayment.objects.filter(
+                supplier=customer, 
+                currency="M"
             )
-            total_payments = sum(p.amount for p in customer.payments.all())
-            total_supplier_payments = sum(p.amount for p in customer.supplier_payments.filter(currency = "M"))
-            debt = total_sales - total_payments - total_m_purchases + total_supplier_payments
-
-            if debt > 0:
+            total_supplier_payments = Decimal('0')
+            for sp in supplier_payments:
+                total_supplier_payments += Decimal(str(sp.amount)) if sp.amount else Decimal('0')
+            
+            # Borc hesablanması
+            # Borc = Satışlar - Ödənişlər - Alışlar + Tədarükçü ödənişləri
+            debt = total_sales - total_payments - total_purchases + total_supplier_payments
+            
+            # Yalnız borcu olan müştəriləri götür (debt > 0)
+            if debt > Decimal('0'):
+                # Ümumi borc cəminə əlavə et
+                total_customer_debt += debt
+                
                 customers_with_debt.append({
-                    "name": customer.username,
-                    "debt": float(debt),
+                    "id": customer.id,
+                    "username": customer.username,
+                    "full_name": f"{customer.first_name} {customer.last_name}".strip() or customer.username,
                     "phone_number": customer.phone_number,
+                    "debt": float(debt),  # JSON serialization üçün float-a çevir
+                    "total_sales": float(total_sales),
+                    "total_payments": float(total_payments),
+                    "total_purchases": float(total_purchases),
+                    "total_supplier_payments": float(total_supplier_payments),
                 })
-
-        # Borca görə azalan sıraya düzürük
+        
+        # Borca görə azalan sıraya düzürük (ən çox borcdan ən az borca)
         customers_with_debt.sort(key=lambda x: x["debt"], reverse=True)
-
-        # Pagination tətbiq edirik
+        
+        # Pagination
         paginator = CustomPagination()
         paginated_customers = paginator.paginate_queryset(customers_with_debt, request)
+        
+        # Pagination response-a ümumi borc cəmini əlavə et
+        response = paginator.get_paginated_response(paginated_customers)
+        response.data['total_customer_debt'] = float(total_customer_debt)
+        response.data['total_customers_with_debt'] = len(customers_with_debt)
+        
+        return response
 
-        return paginator.get_paginated_response(paginated_customers)
-    
+
 class StockOutProductsListAPIView(ListAPIView):
     def get_queryset(self):
         return Product.objects.filter(amount__lte=20)
@@ -2544,7 +2599,7 @@ class SupplierPaymentCreateAPIView(CreateAPIView):
         if serializer.is_valid():
             serializer.save()
             customer = CustomUser.objects.get(id=payment_data["supplier"])
-            # customer_debt = sum([sale.price * sale.amount for sale in customer.customer_sales.all()])
+            
             c_purchases = Purchase.objects.filter(supplier=customer, status="A", purchaselist__currency="M")
             c_sales = Sale.objects.filter(customer=customer, status="S")
             c_payments = Payment.objects.filter(customer=customer)
@@ -2556,27 +2611,31 @@ class SupplierPaymentCreateAPIView(CreateAPIView):
             total_c_supplierpayments = sum(supplierpayment.amount for supplierpayment in c_supplierpayments)
 
             total_c_debt = total_c_sale - total_c_payments - total_c_purchases + total_c_supplierpayments
-            dt = payment_data["datetime"].split("T")[0]
-            dt_data = dt.split("-")
-
+            
+            # DÜZƏLİŞ: datetime obyektindən tarix çıxarılması
+            # Əgər payment_data["datetime"] stringdirsə, əvvəlcə datetime-ə çevir
+            if isinstance(payment_data["datetime"], str):
+                dt = datetime.fromisoformat(payment_data["datetime"])
+            else:
+                dt = payment_data["datetime"]  # artıq datetime obyektidirsə
+            
             customeractionlist = CustomerActionList.objects.create()
 
             CustomerAction.objects.create(
-                customeractionlist = customeractionlist,
-                customer = customer,
-                date = datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))),
-                payment_amount = payment_data["amount"],
-                total_amount = 0,
-                remaining_amount = total_c_debt,
-                action = "Kassadan çıxış"
+                customeractionlist=customeractionlist,
+                customer=customer,
+                date=dt.date(),  # DÜZƏLİŞ: .date() istifadə et
+                payment_amount=payment_data["amount"],
+                total_amount=0,
+                remaining_amount=total_c_debt,
+                action="Kassadan çıxış"
             )
 
             response_data = {
                 "message": "Ödəniş əlavə olundu."
             }
             return Response(response_data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)    
 class SupplierPaymentRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
     queryset = SupplierPayment.objects.all()
     serializer_class = SupplierPaymentCreateSerializer

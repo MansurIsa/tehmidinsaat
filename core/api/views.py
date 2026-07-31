@@ -4,6 +4,7 @@ from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status, filters
 from rest_framework.pagination import PageNumberPagination
+from accounting.models import Payment, Purchase, Sale, SupplierPayment
 from core.models import (
     CustomUser, SiteSettings, Banner, ProductCategory,
      Product, ProductAbout, Application, SocialMedia, Advantage,
@@ -582,41 +583,110 @@ class TotalCustomerDebtAPIView(APIView):
     """
     permission_classes = [IsAdminUser]
     
-    def get(self, request):
-        customers = CustomUser.objects.prefetch_related(
-            "customer_sales",
-            "payments",
-            "supplier_purchases",
-            "supplier_payments"
-        )
+    def _get_multiplier(self, product):
+        """
+        Məhsulun vahidinə görə çarpanı qaytarır
+        """
+        if not product:
+            return Decimal('1')
         
-        total_debt = Decimal('0.00')
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return Decimal(str(product.unit_weight))
+            if product.unit_length:
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
+
+    def _get_sale_total_value(self, sale):
+        """
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        """
+        if not sale or not sale.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(sale.product)
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        
+        return multiplier * amount * price
+
+    def _get_purchase_total_value(self, purchase):
+        """
+        Bir alışın ümumi dəyərini hesablayır: multiplier * amount * price
+        """
+        if not purchase or not purchase.product:
+            return Decimal('0')
+        
+        multiplier = self._get_multiplier(purchase.product)
+        amount = Decimal(str(purchase.amount)) if purchase.amount else Decimal('0')
+        price = Decimal(str(purchase.price)) if purchase.price else Decimal('0')
+        
+        return multiplier * amount * price
+
+    def get(self, request):
+        customers = CustomUser.objects.all()
+        
+        total_debt = Decimal('0')
         customer_details = []
         
         for customer in customers:
-            total_sales = sum(
-                s.price * s.amount for s in customer.customer_sales.all() if s.status == "S"
-            )
-            total_m_purchases = sum(
-                p.price * p.amount for p in customer.supplier_purchases.all() 
-                if p.status == "A" and p.purchaselist.currency == "M"
-            )
-            total_payments = sum(p.amount for p in customer.payments.all())
-            total_supplier_payments = sum(p.amount for p in customer.supplier_payments.filter(currency="M"))
+            # 1. Satışlar (status = "S")
+            sales = Sale.objects.filter(customer=customer, status="S")
+            total_sales = Decimal('0')
+            for sale in sales:
+                total_sales += self._get_sale_total_value(sale)
             
-            debt = total_sales - total_payments - total_m_purchases + total_supplier_payments
+            # 2. Ödənişlər
+            payments = Payment.objects.filter(customer=customer)
+            total_payments = Decimal('0')
+            for payment in payments:
+                total_payments += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
             
-            if debt > 0:
+            # 3. Alışlar (status = "A" və currency = "M")
+            purchases = Purchase.objects.filter(
+                supplier=customer, 
+                status="A", 
+                purchaselist__currency="M"
+            )
+            total_purchases = Decimal('0')
+            for purchase in purchases:
+                total_purchases += self._get_purchase_total_value(purchase)
+            
+            # 4. Tədarükçü ödənişləri (currency = "M")
+            supplier_payments = SupplierPayment.objects.filter(
+                supplier=customer, 
+                currency="M"
+            )
+            total_supplier_payments = Decimal('0')
+            for sp in supplier_payments:
+                total_supplier_payments += Decimal(str(sp.amount)) if sp.amount else Decimal('0')
+            
+            # Borc hesablanması
+            # Borc = Satışlar - Ödənişlər - Alışlar + Tədarükçü ödənişləri
+            debt = total_sales - total_payments - total_purchases + total_supplier_payments
+            
+            if debt > Decimal('0'):
                 total_debt += debt
                 customer_details.append({
+                    "id": customer.id,
                     "username": customer.username,
-                    "debt": float(debt),
+                    "full_name": f"{customer.first_name} {customer.last_name}".strip() or customer.username,
                     "phone_number": customer.phone_number,
-                    "id": customer.id
+                    "debt": float(debt),
+                    "total_sales": float(total_sales),
+                    "total_payments": float(total_payments),
+                    "total_purchases": float(total_purchases),
+                    "total_supplier_payments": float(total_supplier_payments),
                 })
         
-        return Response({
-            'total_customer_debt': float(total_debt),
-            'total_customers_with_debt': len(customer_details),
-            'customers': customer_details
-        }, status=status.HTTP_200_OK)
+        # Borca görə azalan sıra
+        customer_details.sort(key=lambda x: x["debt"], reverse=True)
+        
+        response_data = {
+            "total_customer_debt": float(total_debt),
+            "total_customers_with_debt": len(customer_details),
+            "customers": customer_details
+        }
+        
+        return Response(response_data, status=status.HTTP_200_OK)
