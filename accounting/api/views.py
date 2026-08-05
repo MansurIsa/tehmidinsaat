@@ -22,6 +22,33 @@ from decimal import Decimal
 
 from rest_framework.filters import BaseFilterBackend
 
+
+def get_fifo_cost_and_consume(stock: Stock, amount: Decimal) -> Decimal:
+    """
+    Stock-dan FIFO ilə `amount` qədər çıxarır və çəkili orta maya dəyərini qaytarır.
+    Batches format: [{"amount": ..., "purchase_price": <maya dəyəri>, "date": ..., "purchase_id": ...}, ...]
+    """
+    removed_batches = stock.remove_from_batches(amount)  # bu artıq stock.save() edir
+    total_cost = Decimal("0.00")
+    total_amount = Decimal("0.00")
+    for batch in removed_batches:
+        b_amount = Decimal(str(batch["amount"]))
+        b_price = Decimal(str(batch["purchase_price"]))
+        total_cost += b_amount * b_price
+        total_amount += b_amount
+
+    if total_amount > 0:
+        return (total_cost / total_amount).quantize(Decimal("0.01"))
+    return Decimal("0.00")
+
+
+def return_amount_to_stock(stock: Stock, amount: Decimal, cost_price: Decimal, date=None, purchase_id=None):
+    """
+    Satış ləğv edildikdə / azaldıqda anbara geri qaytarılan miqdarı
+    yeni partiya kimi əlavə edir (FIFO ardıcıllığı üçün).
+    """
+    stock.add_batch(amount, cost_price, date or timezone.now().date(), purchase_id=purchase_id)
+
 class TotalDebtFilterBackend(BaseFilterBackend):
     """
     Filter queryset by min_total_debt and max_total_debt query params.
@@ -127,13 +154,17 @@ class PurchaseCreateAPIView(CreateAPIView):
     serializer_class = PurchaseCreateSerializer
 
     def create(self, request, *args, **kwargs):
-        
+
         purchase_data = {
             "supplier": request.data.get("supplier"),
             "product": request.data.get("product"),
             "amount": request.data.get("amount"),
             "date": request.data.get("date"),
-            "status": request.data.get("status")
+            "status": request.data.get("status"),
+            "price": request.data.get("purchase_price"),
+            "cost_price": request.data.get("cost_price"),
+            "sale_price": request.data.get("price"),
+            "discount_price": request.data.get("discount_price"),
         }
 
         product_data = {
@@ -146,43 +177,38 @@ class PurchaseCreateAPIView(CreateAPIView):
 
         serializer = self.get_serializer(data=purchase_data)
         if serializer.is_valid():
-            serializer.save()
+            purchase = serializer.save()
             product = Product.objects.get(id=purchase_data["product"])
+
             product.cost_price = product_data["cost_price"]
             product.purchase_price = product_data["purchase_price"]
             product.price = product_data["price"]
             product.discount_price = product_data["discount_price"]
             product.currency = product_data["currency"] if product_data["currency"] else product.currency
-            # product.amount = product.amount + int(purchase_data["amount"])
             product.save()
 
             stock_status = serializer.data.get("status")
             if stock_status == "A":
-                stock, created = Stock.objects.get_or_create(
-                    product = product
+                stock, created = Stock.objects.get_or_create(product=product)
+                # DƏYİŞDİ: birbaşa amount artırmaq yerinə FIFO partiyası kimi əlavə edirik
+                stock.add_batch(
+                    purchase_data["amount"],
+                    purchase_data["cost_price"],
+                    purchase_data["date"],
+                    purchase_id=purchase.id
                 )
-                product.amount = product.amount + Decimal(str(purchase_data["amount"]))
-                stock.amount = stock.amount + Decimal(str(purchase_data["amount"]))
-                stock.save()
-
-                # dt_data = purchase_data["date"].split("-")
-                # ProductAction.objects.create(
-                #     product = product,
-                #     date = datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))),
-                #     incoming_product_number = int(purchase_data["amount"]),
-                #     remaining_product_number = stock.amount
-                # )
+                product.amount = stock.amount
+                product.save()
 
             response_data = {
                 "message": f"{Decimal(str(purchase_data['amount']))} Məhsul alındı: {product.name}"
             }
             return Response(response_data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
 class PurchaseRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
     queryset = Purchase.objects.all()
     serializer_class = PurchaseCreateSerializer
-    lookup_field = "id" 
+    lookup_field = "id"
 
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -193,90 +219,73 @@ class PurchaseRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
             serializer.save()
             instance.product.purchase_price = instance.price
             instance.product.save()
-            # instance.product.amount = instance.product.amount - previous_instance_amount + instance.amount
-            # instance.product.save()
+
             customeractionlist = CustomerActionList.objects.create()
 
             if previous_instance_status == "G" and instance.status == "A":
-                stock, created = Stock.objects.get_or_create(
-                    product = instance.product
-                )
-
-                stock.amount = stock.amount + instance.amount
-                stock.save()
+                stock, created = Stock.objects.get_or_create(product=instance.product)
+                # DƏYİŞDİ: FIFO partiyası kimi əlavə et
+                stock.add_batch(instance.amount, instance.cost_price, instance.date, purchase_id=instance.id)
+                instance.product.amount = stock.amount
+                instance.product.save()
 
                 ProductAction.objects.create(
-                    product = instance.product,
-                    date = instance.date,
-                    incoming_product_number = instance.amount,
-                    remaining_product_number = stock.amount,
-                    action = "Anbara əlavə edildi"
+                    product=instance.product,
+                    date=instance.date,
+                    incoming_product_number=instance.amount,
+                    remaining_product_number=stock.amount,
+                    action="Anbara əlavə edildi"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.supplier,
-                    product = instance.product,
-                    date = instance.date,
-                    product_price = instance.price * instance.amount,
-                    action = "Məhsul alışı icra edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.supplier,
+                    product=instance.product,
+                    date=instance.date,
+                    product_price=instance.price * instance.amount,
+                    action="Məhsul alışı icra edildi"
                 )
             elif previous_instance_status == "A" and instance.status == "G":
-                stock = Stock.objects.get(
-                    product = instance.product
-                )
-                stock.amount = stock.amount - previous_instance_amount
-                stock.save()
+                stock = Stock.objects.get(product=instance.product)
+                # DƏYİŞDİ: bu partiyanı FIFO strukturundan sil
+                stock.remove_batch_by_purchase_id(instance.id)
+                instance.product.amount = stock.amount
+                instance.product.save()
                 ProductAction.objects.create(
-                    product = instance.product,
-                    date = instance.date,
-                    remaining_product_number = stock.amount,
-                    action = "Anbardan silindi"
+                    product=instance.product,
+                    date=instance.date,
+                    remaining_product_number=stock.amount,
+                    action="Anbardan silindi"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.supplier,
-                    product = instance.product,
-                    date = instance.date,
-                    product_price = instance.price * instance.amount,
-                    action = "Məhsul alışı ləğv edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.supplier,
+                    product=instance.product,
+                    date=instance.date,
+                    product_price=instance.price * instance.amount,
+                    action="Məhsul alışı ləğv edildi"
                 )
             elif previous_instance_status == "A" and instance.status == "A":
-                stock = Stock.objects.get(
-                    product = instance.product
-                )
-                stock.amount = stock.amount - previous_instance_amount + instance.amount
-                stock.save()
+                stock = Stock.objects.get(product=instance.product)
+                # DƏYİŞDİ: köhnə partiyanı sil, yenisini instance-un cari amount/cost_price-ı ilə əlavə et
+                stock.remove_batch_by_purchase_id(instance.id)
+                stock.add_batch(instance.amount, instance.cost_price, instance.date, purchase_id=instance.id)
+                instance.product.amount = stock.amount
+                instance.product.save()
                 ProductAction.objects.create(
-                    product = instance.product,
-                    date = instance.date,
-                    incoming_product_number = instance.amount - previous_instance_amount,
-                    remaining_product_number = stock.amount,
-                    action = "Anbara əlavə edildi"
+                    product=instance.product,
+                    date=instance.date,
+                    incoming_product_number=instance.amount - previous_instance_amount,
+                    remaining_product_number=stock.amount,
+                    action="Anbara əlavə edildi"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.supplier,
-                    product = instance.product,
-                    date = instance.date,
-                    product_price = instance.price * (instance.amount - previous_instance_amount),
-                    action = "Məhsul alışı əlavə edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.supplier,
+                    product=instance.product,
+                    date=instance.date,
+                    product_price=instance.price * (instance.amount - previous_instance_amount),
+                    action="Məhsul alışı əlavə edildi"
                 )
-                
-            instance.product.amount = instance.product.stock.amount
-            instance.product.save()
-            # pr_serializer = ProductUpdateSerializer(instance.product, data=product_data, partial=True)
-            # print(type(instance.product))
-            # print(pr_serializer.is_valid())
-            # if pr_serializer.is_valid():
-            #     print(pr_serializer.data)
-            #     pr_serializer.save()
-            # else:
-            #     return Response(pr_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-            # productaction = instance.product_actions.all()
-            # productaction.product = instance.product
-            # productaction.date = instance.datetime.date()
-            # productaction.incoming_product_number = instance.amount
-            # productaction.save()
 
             return Response(serializer.data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -284,43 +293,45 @@ class PurchaseRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
     def delete(self, request, *args, **kwargs):
         instance = self.get_object()
         if instance.status == 'A':
-            instance.product.stock.amount = instance.product.stock.amount - instance.amount
+            stock = instance.product.stock
             customeractionlist = CustomerActionList.objects.create()
-            if instance.product.stock.amount > 0:
-                instance.product.stock.save()
-                instance.product.amount = instance.product.stock.amount
+            # DƏYİŞDİ: FIFO strukturundan bu partiyanı sil
+            stock.remove_batch_by_purchase_id(instance.id)
+
+            if stock.amount > 0:
+                instance.product.amount = stock.amount
                 instance.product.save()
                 ProductAction.objects.create(
-                    product = instance.product,
-                    date = instance.date,
-                    remaining_product_number = instance.product.stock.amount,
-                    action = "Anbardan silindi"
+                    product=instance.product,
+                    date=instance.date,
+                    remaining_product_number=stock.amount,
+                    action="Anbardan silindi"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.supplier,
-                    product = instance.product,
-                    date = instance.date,
-                    product_price = instance.price * instance.amount,
-                    action = "Məhsul alışı ləğv edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.supplier,
+                    product=instance.product,
+                    date=instance.date,
+                    product_price=instance.price * instance.amount,
+                    action="Məhsul alışı ləğv edildi"
                 )
             else:
-                instance.product.stock.delete()
+                stock.delete()
                 instance.product.amount = 0
                 instance.product.save()
                 ProductAction.objects.create(
-                    product = instance.product,
-                    date = instance.date,
-                    remaining_product_number = 0,
-                    action = "Anbardan silindi"
+                    product=instance.product,
+                    date=instance.date,
+                    remaining_product_number=0,
+                    action="Anbardan silindi"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.supplier,
-                    product = instance.product,
-                    date = instance.date,
-                    product_price = instance.price * instance.amount,
-                    action = "Məhsul alışı ləğv edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.supplier,
+                    product=instance.product,
+                    date=instance.date,
+                    product_price=instance.price * instance.amount,
+                    action="Məhsul alışı ləğv edildi"
                 )
         return super().delete(request, *args, **kwargs)
 
@@ -516,51 +527,49 @@ class BulkPurchaseAPIView(APIView):
                 for i in range(len(products)):
                     product = get_object_or_404(Product, id=products[i])
                     purchase, created = Purchase.objects.get_or_create(
-                        supplier = supplier,
-                        product = product,
-                        purchaselist = purchaselist
-                        # amount = amounts[i],
-                        # date = date,
-                        # status = p_status,
+                        supplier=supplier,
+                        product=product,
+                        purchaselist=purchaselist
                     )
                     if created:
                         purchase.amount = amounts[i]
                         purchase.date = date
                         purchase.status = p_status
                         purchase.price = purchase_prices[i]
+                        purchase.cost_price = cost_prices[i]
+                        purchase.sale_price = prices[i]
+                        purchase.discount_price = discount_prices[i]
                         purchase.save()
+
                         product.purchase_price = purchase_prices[i]
                         product.cost_price = cost_prices[i]
                         product.price = prices[i]
                         product.discount_price = discount_prices[i]
                         product.currency = currency
-                        # product.amount = product.amount + amounts[i]
                         product.updated_at_purchase_time = timezone.now()
                         product.save()
 
                         if p_status == "A":
-                            stock, created = Stock.objects.get_or_create(
-                                product = product
-                            )
-                            stock.amount = stock.amount + amounts[i]
-                            stock.save()
+                            stock, created = Stock.objects.get_or_create(product=product)
+                            # DƏYİŞDİ: FIFO partiyası kimi əlavə et
+                            stock.add_batch(amounts[i], cost_prices[i], date, purchase_id=purchase.id)
                             product.amount = stock.amount
                             product.save()
 
                             ProductAction.objects.create(
-                                product = product,
-                                date = date,
-                                incoming_product_number = amounts[i],
-                                remaining_product_number = stock.amount,
-                                action = "Anbara əlavə edildi"
+                                product=product,
+                                date=date,
+                                incoming_product_number=amounts[i],
+                                remaining_product_number=stock.amount,
+                                action="Anbara əlavə edildi"
                             )
                             CustomerAction.objects.create(
-                                customeractionlist = customeractionlist,
-                                customer = supplier,
-                                product = product,
-                                date = date,
-                                product_price = purchase_prices[i] * amounts[i],
-                                action = "Məhsul alışı icra edildi"
+                                customeractionlist=customeractionlist,
+                                customer=supplier,
+                                product=product,
+                                date=date,
+                                product_price=purchase_prices[i] * amounts[i],
+                                action="Məhsul alışı icra edildi"
                             )
                         else:
                             if customeractionlist.id is not None:
@@ -571,40 +580,42 @@ class BulkPurchaseAPIView(APIView):
                         purchase.date = date
                         purchase.status = p_status
                         purchase.price = purchase_prices[i]
+                        purchase.cost_price = cost_prices[i]
+                        purchase.sale_price = prices[i]
+                        purchase.discount_price = discount_prices[i]
                         purchase.save()
+
                         product.purchase_price = purchase_prices[i]
                         product.cost_price = cost_prices[i]
                         product.price = prices[i]
                         product.discount_price = discount_prices[i]
                         product.currency = currency
-                        # product.amount = product.amount + amounts[i]
                         product.updated_at_purchase_time = timezone.now()
                         product.save()
 
                         if p_status == "A":
-                            stock, created = Stock.objects.get_or_create(
-                                product = product
-                            )
-                            stock.amount = stock.amount - old_p_amount + amounts[i]
-                            stock.save()
+                            stock, created = Stock.objects.get_or_create(product=product)
+                            # DƏYİŞDİ: köhnə partiyanı sil, yenisini əlavə et (FIFO strukturu korlanmasın deyə)
+                            stock.remove_batch_by_purchase_id(purchase.id)
+                            stock.add_batch(amounts[i], cost_prices[i], date, purchase_id=purchase.id)
                             product.amount = stock.amount
                             product.save()
 
                             ProductAction.objects.create(
-                                product = product,
-                                date = date,
-                                incoming_product_number = amounts[i] - old_p_amount,
-                                remaining_product_number = stock.amount,
-                                action = "Anbara əlavə edildi"
+                                product=product,
+                                date=date,
+                                incoming_product_number=amounts[i] - old_p_amount,
+                                remaining_product_number=stock.amount,
+                                action="Anbara əlavə edildi"
                             )
 
                             CustomerAction.objects.create(
-                                customeractionlist = customeractionlist,
-                                customer = supplier,
-                                product = product,
-                                date = date,
-                                product_price = purchase_prices[i] * (amounts[i] - old_p_amount),
-                                action = "Məhsul alışı icra edildi"
+                                customeractionlist=customeractionlist,
+                                customer=supplier,
+                                product=product,
+                                date=date,
+                                product_price=purchase_prices[i] * (amounts[i] - old_p_amount),
+                                action="Məhsul alışı icra edildi"
                             )
                         else:
                             if customeractionlist.id is not None:
@@ -614,48 +625,48 @@ class BulkPurchaseAPIView(APIView):
                 purchaselist = PurchaseList.objects.create(currency=currency)
                 for i in range(len(products)):
                     product = get_object_or_404(Product, id=products[i])
-                    Purchase.objects.create(
-                        supplier = supplier,
-                        product = product,
-                        purchaselist = purchaselist,
-                        amount = amounts[i],
-                        price = purchase_prices[i],
-                        date = date,
-                        status = p_status,
+                    purchase = Purchase.objects.create(
+                        supplier=supplier,
+                        product=product,
+                        purchaselist=purchaselist,
+                        amount=amounts[i],
+                        price=purchase_prices[i],
+                        date=date,
+                        status=p_status,
+                        cost_price=cost_prices[i],
+                        sale_price=prices[i],
+                        discount_price=discount_prices[i],
                     )
                     product.purchase_price = purchase_prices[i]
                     product.cost_price = cost_prices[i]
                     product.price = prices[i]
                     product.discount_price = discount_prices[i]
                     product.currency = currency
-                    # product.amount = product.amount + amounts[i]
                     product.updated_at_purchase_time = timezone.now()
                     product.save()
 
                     if p_status == "A":
-                        stock, created = Stock.objects.get_or_create(
-                            product = product
-                        )
-                        stock.amount = stock.amount + amounts[i]
-                        stock.save()
+                        stock, created = Stock.objects.get_or_create(product=product)
+                        # DƏYİŞDİ: FIFO partiyası kimi əlavə et
+                        stock.add_batch(amounts[i], cost_prices[i], date, purchase_id=purchase.id)
                         product.amount = stock.amount
                         product.save()
 
                         ProductAction.objects.create(
-                            product = product,
-                            date = date,
-                            incoming_product_number = amounts[i],
-                            remaining_product_number = stock.amount,
-                            action = "Anbara əlavə edildi"
+                            product=product,
+                            date=date,
+                            incoming_product_number=amounts[i],
+                            remaining_product_number=stock.amount,
+                            action="Anbara əlavə edildi"
                         )
 
                         CustomerAction.objects.create(
-                            customeractionlist = customeractionlist,
-                            customer = supplier,
-                            product = product,
-                            date = date,
-                            product_price = purchase_prices[i] * amounts[i],
-                            action = "Məhsul alışı icra edildi"
+                            customeractionlist=customeractionlist,
+                            customer=supplier,
+                            product=product,
+                            date=date,
+                            product_price=purchase_prices[i] * amounts[i],
+                            action="Məhsul alışı icra edildi"
                         )
                     else:
                         if customeractionlist.id is not None:
@@ -681,43 +692,40 @@ class AddToStockAPIView(APIView):
         if serializer.is_valid():
             item_ids = serializer.validated_data["item_ids"]
             items = Purchase.objects.filter(id__in=item_ids)
-            
+
             customeractionlist = CustomerActionList.objects.create()
 
             for item in items:
-                stock, created = Stock.objects.get_or_create(
-                    product = item.product
-                )
-                stock.amount = stock.amount + item.amount
-                stock.save()
+                stock, created = Stock.objects.get_or_create(product=item.product)
+                # DƏYİŞDİ: FIFO partiyası kimi əlavə et
+                stock.add_batch(item.amount, item.cost_price, item.date, purchase_id=item.id)
                 item.status = "A"
                 item.save()
                 item.product.amount = stock.amount
                 item.product.save()
 
                 ProductAction.objects.create(
-                    product = item.product,
-                    date = item.date,
-                    incoming_product_number = item.amount,
-                    remaining_product_number = stock.amount,
-                    action = "Anbara əlavə edildi"
+                    product=item.product,
+                    date=item.date,
+                    incoming_product_number=item.amount,
+                    remaining_product_number=stock.amount,
+                    action="Anbara əlavə edildi"
                 )
 
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = item.supplier,
-                    product = item.product,
-                    date = item.date,
-                    product_price = item.price * item.amount,
-                    action = "Məhsul alışı icra edildi"
+                    customeractionlist=customeractionlist,
+                    customer=item.supplier,
+                    product=item.product,
+                    date=item.date,
+                    product_price=item.price * item.amount,
+                    action="Məhsul alışı icra edildi"
                 )
-                
+
             response_data = {
                 "message": f"{len(items)} məhsul anbara əlavə edildi."
             }
             return Response(response_data, status=status.HTTP_200_OK)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)    
 class StockRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
     queryset = Stock.objects.all()
     serializer_class = StockUpdateSerializer
@@ -1051,47 +1059,47 @@ class SaleCreateAPIView(CreateAPIView):
     serializer_class = SaleCreateSerializer
 
     def create(self, request, *args, **kwargs):
-       sale_data = {
-           "seller": request.user.id,
-           "product": request.data.get("product"),
-           "customer": request.data.get("customer"),
-           "amount": request.data.get("amount"),
-           "datetime": request.data.get("datetime"),
-           "price": request.data.get("price"),
-           "status": request.data.get("status")
+        sale_data = {
+            "seller": request.user.id,
+            "product": request.data.get("product"),
+            "customer": request.data.get("customer"),
+            "amount": request.data.get("amount"),
+            "datetime": request.data.get("datetime"),
+            "price": request.data.get("price"),
+            "status": request.data.get("status")
         }
-       serializer = self.get_serializer(data=sale_data)
-       if serializer.is_valid():
-            serializer.save()
+        serializer = self.get_serializer(data=sale_data)
+        if serializer.is_valid():
+            sale = serializer.save()
             product = Product.objects.get(id=sale_data["product"])
-            # product.amount = product.amount - int(sale_data["amount"])
-            # product.save()
-            if hasattr(product, "stock"):
-                product.stock.amount = product.stock.amount - Decimal(str(sale_data["amount"]))
-                product.stock.save()
+
+            if sale.status == "S" and hasattr(product, "stock"):
+                # DƏYİŞDİ: FIFO ilə maya dəyərini hesablayıb Sale.cost_price-ə yazırıq
+                fifo_cost = get_fifo_cost_and_consume(product.stock, Decimal(str(sale_data["amount"])))
+                sale.cost_price = fifo_cost
+                sale.save(update_fields=["cost_price"])
                 product.amount = product.stock.amount
                 product.save()
+
             customer = CustomUser.objects.get(id=sale_data["customer"])
             dt = sale_data["datetime"].split("T")[0]
             dt_data = dt.split("-")
             ProductAction.objects.create(
-               product = product,
-               customer = customer,
-               date = datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))),
-            #    incoming_product_number = product.amount,
-               sold_product_number = sale_data["amount"],
-               remaining_product_number = product.amount     
+                product=product,
+                customer=customer,
+                date=datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))),
+                sold_product_number=sale_data["amount"],
+                remaining_product_number=product.amount
             )
             CustomerAction.objects.create(
-                customer = customer,
-                product = product,
-                date = datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))), 
-                product_price = Decimal(str(sale_data["price"])) * Decimal(str(sale_data["amount"]))
+                customer=customer,
+                product=product,
+                date=datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))),
+                product_price=Decimal(str(sale_data["price"])) * Decimal(str(sale_data["amount"]))
             )
             response_data = {"message": "Satış edildi."}
             return Response(response_data, status=status.HTTP_201_CREATED)
-       return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)    
 class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
     queryset = Sale.objects.all()
     serializer_class = SaleCreateSerializer
@@ -1103,103 +1111,116 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
         if serializer.is_valid():
             previous_instance_amount = instance.amount
             previous_instance_status = instance.status
+            previous_cost_price = instance.cost_price
             serializer.save()
 
             customeractionlist = CustomerActionList.objects.create()
 
             if previous_instance_status == "G" and instance.status == "S":
-                instance.product.amount = instance.product.amount - instance.amount
-                instance.product.save()
                 if hasattr(instance.product, "stock"):
-                    instance.product.stock.amount = instance.product.stock.amount - instance.amount
-                    instance.product.stock.save()
+                    fifo_cost = get_fifo_cost_and_consume(instance.product.stock, instance.amount)
+                    instance.cost_price = fifo_cost
+                    instance.save(update_fields=["cost_price"])
+                    instance.product.amount = instance.product.stock.amount
+                instance.product.save()
                 ProductAction.objects.create(
-                    product = instance.product,
-                    customer = instance.customer,
-                    date = instance.datetime.date(), 
-                    sold_product_number = instance.amount,
-                    remaining_product_number = instance.product.amount,
-                    action = "Məhsul satıldı"
+                    product=instance.product,
+                    customer=instance.customer,
+                    date=instance.datetime.date(),
+                    sold_product_number=instance.amount,
+                    remaining_product_number=instance.product.amount,
+                    action="Məhsul satıldı"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.customer,
-                    product = instance.product,
-                    date = instance.datetime.date(), 
-                    product_price = instance.price * instance.amount,
-                    action = "Məhsul satışı icra edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.customer,
+                    product=instance.product,
+                    date=instance.datetime.date(),
+                    product_price=instance.price * instance.amount,
+                    action="Məhsul satışı icra edildi"
                 )
             elif previous_instance_status == "S" and instance.status == "G":
-                instance.product.amount = instance.product.amount + instance.amount
-                instance.product.save()
                 if hasattr(instance.product, "stock"):
-                    instance.product.stock.amount = instance.product.stock.amount + instance.amount
-                    instance.product.stock.save()
+                    # DƏYİŞDİ: geri qaytarılan miqdarı köhnə maya dəyəri ilə yeni partiya kimi geri qaytar
+                    return_amount_to_stock(
+                        instance.product.stock, previous_instance_amount,
+                        previous_cost_price, instance.datetime.date()
+                    )
+                    instance.product.amount = instance.product.stock.amount
+                instance.product.save()
                 ProductAction.objects.create(
-                    product = instance.product,
-                    customer = instance.customer,
-                    date = instance.datetime.date(), 
-                    remaining_product_number = instance.product.amount,
-                    action = "Anbara əlavə edildi"
+                    product=instance.product,
+                    customer=instance.customer,
+                    date=instance.datetime.date(),
+                    remaining_product_number=instance.product.amount,
+                    action="Anbara əlavə edildi"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.customer,
-                    product = instance.product,
-                    date = instance.datetime.date(), 
-                    product_price = instance.price * instance.amount,
-                    action = "Məhsul satışı ləğv edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.customer,
+                    product=instance.product,
+                    date=instance.datetime.date(),
+                    product_price=instance.price * instance.amount,
+                    action="Məhsul satışı ləğv edildi"
                 )
             elif previous_instance_status == "S" and instance.status == "S":
-                instance.product.amount = instance.product.amount + previous_instance_amount - instance.amount
-                instance.product.save()
                 if hasattr(instance.product, "stock"):
-                    instance.product.stock.amount = instance.product.stock.amount + previous_instance_amount - instance.amount
-                    instance.product.stock.save()
+                    # DƏYİŞDİ: əvvəlcə köhnə miqdarı köhnə maya dəyəri ilə geri qaytar, sonra yeni miqdarı FIFO ilə çıxar
+                    return_amount_to_stock(
+                        instance.product.stock, previous_instance_amount,
+                        previous_cost_price, instance.datetime.date()
+                    )
+                    fifo_cost = get_fifo_cost_and_consume(instance.product.stock, instance.amount)
+                    instance.cost_price = fifo_cost
+                    instance.save(update_fields=["cost_price"])
+                    instance.product.amount = instance.product.stock.amount
+                instance.product.save()
                 ProductAction.objects.create(
-                    product = instance.product,
-                    customer = instance.customer,
-                    date = instance.datetime.date(), 
-                    sold_product_number = instance.amount - previous_instance_amount,
-                    remaining_product_number = instance.product.amount,
-                    action = "Məhsul satıldı"
+                    product=instance.product,
+                    customer=instance.customer,
+                    date=instance.datetime.date(),
+                    sold_product_number=instance.amount - previous_instance_amount,
+                    remaining_product_number=instance.product.amount,
+                    action="Məhsul satıldı"
                 )
                 CustomerAction.objects.create(
-                    customeractionlist = customeractionlist,
-                    customer = instance.customer,
-                    product = instance.product,
-                    date = instance.datetime.date(), 
-                    product_price = instance.price * instance.amount,
-                    action = "Məhsul satışı icra edildi"
+                    customeractionlist=customeractionlist,
+                    customer=instance.customer,
+                    product=instance.product,
+                    date=instance.datetime.date(),
+                    product_price=instance.price * instance.amount,
+                    action="Məhsul satışı icra edildi"
                 )
             return Response(serializer.data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
+
     def delete(self, request, *args, **kwargs):
         instance = self.get_object()
         if instance.status == 'S':
-            instance.product.stock.amount = instance.product.stock.amount + instance.amount
             customeractionlist = CustomerActionList.objects.create()
-            instance.product.stock.save()
+            # DƏYİŞDİ: silinən satışın miqdarını öz maya dəyəri ilə anbara geri qaytar
+            return_amount_to_stock(
+                instance.product.stock, instance.amount,
+                instance.cost_price, instance.datetime.date()
+            )
             instance.product.amount = instance.product.stock.amount
             instance.product.save()
             ProductAction.objects.create(
-                product = instance.product,
-                date = instance.datetime.date(),
-                remaining_product_number = instance.product.stock.amount,
-                action = "Anbara əlavə edildi"
+                product=instance.product,
+                date=instance.datetime.date(),
+                remaining_product_number=instance.product.stock.amount,
+                action="Anbara əlavə edildi"
             )
             CustomerAction.objects.create(
-                customeractionlist = customeractionlist,
-                customer = instance.customer,
-                product = instance.product,
-                date = instance.datetime.date(),
-                product_price = instance.price * instance.amount,
-                action = "Məhsul satışı ləğv edildi"
+                customeractionlist=customeractionlist,
+                customer=instance.customer,
+                product=instance.product,
+                date=instance.datetime.date(),
+                product_price=instance.price * instance.amount,
+                action="Məhsul satışı ləğv edildi"
             )
-            
-        return super().delete(request, *args, **kwargs)
 
+        return super().delete(request, *args, **kwargs)
     
 class BulkSaleAPIView(APIView):
     def post(self, request):
@@ -1212,7 +1233,6 @@ class BulkSaleAPIView(APIView):
             amounts = serializer.validated_data["amounts"]
             datetimes = serializer.validated_data["datetimes"]
             statuses = serializer.validated_data["statuses"]
-            
 
             seller = request.user
             customer = CustomUser.objects.get(id=customer_id)
@@ -1223,11 +1243,9 @@ class BulkSaleAPIView(APIView):
                 for i in range(len(products_id)):
                     product = get_object_or_404(Product, id=products_id[i])
                     sale, created = Sale.objects.get_or_create(
-                        customer = customer,
-                        salelist = salelist,
-                        product = product, 
-                        # datetime = datetimes[i],
-                        # price = prices[i],
+                        customer=customer,
+                        salelist=salelist,
+                        product=product,
                     )
                     if created:
                         sale.seller = request.user
@@ -1236,28 +1254,29 @@ class BulkSaleAPIView(APIView):
                         sale.datetime = datetimes[i]
                         sale.price = prices[i]
                         sale.save()
-                        if sale.status == "S":
-                            product.amount = product.amount - sale.amount
+                        if sale.status == "S" and hasattr(product, "stock"):
+                            # DƏYİŞDİ: FIFO ilə maya dəyərini hesabla
+                            fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                            sale.cost_price = fifo_cost
+                            sale.save(update_fields=["cost_price"])
+                            product.amount = product.stock.amount
                             product.save()
-                            if hasattr(product, "stock"):
-                                product.stock.amount = product.stock.amount - sale.amount
-                                product.stock.save()
-                            
+
                             ProductAction.objects.create(
-                                product = product,
-                                customer = customer,
-                                date = datetimes[i].date(), 
-                                sold_product_number = amounts[i],
-                                remaining_product_number = product.amount,
-                                action = "Məhsul satıldı"
+                                product=product,
+                                customer=customer,
+                                date=datetimes[i].date(),
+                                sold_product_number=amounts[i],
+                                remaining_product_number=product.amount,
+                                action="Məhsul satıldı"
                             )
                             CustomerAction.objects.create(
-                                customeractionlist = customeractionlist,
-                                customer = customer,
-                                product = product,
-                                date = datetimes[i].date(), 
-                                product_price = prices[i] * amounts[i],
-                                action = "Məhsul satışı icra edildi"
+                                customeractionlist=customeractionlist,
+                                customer=customer,
+                                product=product,
+                                date=datetimes[i].date(),
+                                product_price=prices[i] * amounts[i],
+                                action="Məhsul satışı icra edildi"
                             )
                         else:
                             if customeractionlist.id is not None:
@@ -1265,132 +1284,138 @@ class BulkSaleAPIView(APIView):
                     else:
                         old_sale_status = sale.status
                         old_sale_amount = sale.amount
+                        old_sale_cost_price = sale.cost_price
                         sale.amount = amounts[i]
                         sale.status = statuses[i]
                         sale.datetime = datetimes[i]
                         sale.price = prices[i]
                         sale.save()
+
                         if old_sale_status == "S" and sale.status == "G":
-                            product.amount = product.amount + old_sale_amount
-                            product.save()
                             if hasattr(product, "stock"):
-                                product.stock.amount = product.amount
-                                product.stock.save()
+                                # DƏYİŞDİ: köhnə miqdarı köhnə maya dəyəri ilə geri qaytar
+                                return_amount_to_stock(product.stock, old_sale_amount, old_sale_cost_price, datetimes[i].date())
+                                product.amount = product.stock.amount
+                                product.save()
 
                             if customeractionlist.id is not None:
                                 customeractionlist.delete()
 
                             ProductAction.objects.create(
-                                product = product,
-                                customer = customer,
-                                date = datetimes[i].date(),
-                                remaining_product_number = product.amount,
-                                action = "Anbara əlavə edildi"
+                                product=product,
+                                customer=customer,
+                                date=datetimes[i].date(),
+                                remaining_product_number=product.amount,
+                                action="Anbara əlavə edildi"
                             )
                             CustomerAction.objects.create(
-                                customeractionlist = customeractionlist,
-                                customer = customer,
-                                product = product,
-                                date = datetimes[i].date(), 
-                                product_price = prices[i] * amounts[i],
-                                action = "Məhsul satışı ləğv edildi"
+                                customeractionlist=customeractionlist,
+                                customer=customer,
+                                product=product,
+                                date=datetimes[i].date(),
+                                product_price=prices[i] * amounts[i],
+                                action="Məhsul satışı ləğv edildi"
                             )
 
                         elif old_sale_status == "G" and sale.status == "S":
-                            product.amount = product.amount - sale.amount
-                            product.save()
                             if hasattr(product, "stock"):
-                                product.stock.amount = product.amount
-                                product.stock.save()
+                                fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                                sale.cost_price = fifo_cost
+                                sale.save(update_fields=["cost_price"])
+                                product.amount = product.stock.amount
+                                product.save()
 
                             ProductAction.objects.create(
-                                product = product,
-                                customer = customer,
-                                date = datetimes[i].date(), 
-                                sold_product_number = amounts[i],
-                                remaining_product_number = product.amount,
-                                action = "Məhsul satıldı"
+                                product=product,
+                                customer=customer,
+                                date=datetimes[i].date(),
+                                sold_product_number=amounts[i],
+                                remaining_product_number=product.amount,
+                                action="Məhsul satıldı"
                             )
                             CustomerAction.objects.create(
-                                customeractionlist = customeractionlist,
-                                customer = customer,
-                                product = product,
-                                date = datetimes[i].date(), 
-                                product_price = prices[i] * amounts[i],
-                                action = "Məhsul satışı icra edildi"
+                                customeractionlist=customeractionlist,
+                                customer=customer,
+                                product=product,
+                                date=datetimes[i].date(),
+                                product_price=prices[i] * amounts[i],
+                                action="Məhsul satışı icra edildi"
                             )
                         elif old_sale_status == "S" and sale.status == "S":
-                            product.amount = product.amount + old_sale_amount - sale.amount
-                            product.save()
                             if hasattr(product, "stock"):
-                                product.stock.amount = product.amount
-                                product.stock.save()
+                                # DƏYİŞDİ: köhnəni geri qaytar, yenisini FIFO ilə yenidən çıxar
+                                return_amount_to_stock(product.stock, old_sale_amount, old_sale_cost_price, datetimes[i].date())
+                                fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                                sale.cost_price = fifo_cost
+                                sale.save(update_fields=["cost_price"])
+                                product.amount = product.stock.amount
+                                product.save()
 
                             ProductAction.objects.create(
-                                product = product,
-                                customer = customer,
-                                date = datetimes[i].date(), 
-                                sold_product_number = amounts[i] - old_sale_amount,
-                                remaining_product_number = product.amount,
-                                action = "Məhsul satıldı"
+                                product=product,
+                                customer=customer,
+                                date=datetimes[i].date(),
+                                sold_product_number=amounts[i] - old_sale_amount,
+                                remaining_product_number=product.amount,
+                                action="Məhsul satıldı"
                             )
                             CustomerAction.objects.create(
-                                customeractionlist = customeractionlist,
-                                customer = customer,
-                                product = product,
-                                date = datetimes[i].date(), 
-                                product_price = prices[i] * (amounts[i] - old_sale_amount),
-                                action = "Məhsul satışı icra edildi"
+                                customeractionlist=customeractionlist,
+                                customer=customer,
+                                product=product,
+                                date=datetimes[i].date(),
+                                product_price=prices[i] * (amounts[i] - old_sale_amount),
+                                action="Məhsul satışı icra edildi"
                             )
-                    
+
                     print("Saved value:", sale.datetime, sale.datetime.tzinfo)
             else:
                 salelist = SaleList.objects.create()
                 for i in range(len(products_id)):
                     product = get_object_or_404(Product, id=products_id[i])
                     sale = Sale.objects.create(
-                        seller = seller,
-                        customer = customer,
-                        salelist = salelist,
-                        product = product,
-                        amount = amounts[i],
-                        datetime = datetimes[i],
-                        price = prices[i],
-                        status = statuses[i]
+                        seller=seller,
+                        customer=customer,
+                        salelist=salelist,
+                        product=product,
+                        amount=amounts[i],
+                        datetime=datetimes[i],
+                        price=prices[i],
+                        status=statuses[i]
                     )
-                    if sale.status == "S":
-                        product.amount = product.amount - amounts[i]
+                    if sale.status == "S" and hasattr(product, "stock"):
+                        # DƏYİŞDİ: FIFO ilə maya dəyərini hesabla
+                        fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                        sale.cost_price = fifo_cost
+                        sale.save(update_fields=["cost_price"])
+                        product.amount = product.stock.amount
                         product.save()
-                        if hasattr(product, "stock"):
-                            product.stock.amount = product.stock.amount - amounts[i]
-                            product.stock.save()
+
                         ProductAction.objects.create(
-                            product = product,
-                            customer = customer,
-                            date = datetimes[i].date(), 
-                            sold_product_number = amounts[i],
-                            remaining_product_number = product.amount,
-                            action = "Məhsul satıldı"
+                            product=product,
+                            customer=customer,
+                            date=datetimes[i].date(),
+                            sold_product_number=amounts[i],
+                            remaining_product_number=product.amount,
+                            action="Məhsul satıldı"
                         )
                         CustomerAction.objects.create(
-                            customeractionlist = customeractionlist,
-                            customer = customer,
-                            product = product,
-                            date = datetimes[i].date(), 
-                            product_price = prices[i] * amounts[i],
-                            action = "Məhsul satışı icra edildi"
+                            customeractionlist=customeractionlist,
+                            customer=customer,
+                            product=product,
+                            date=datetimes[i].date(),
+                            product_price=prices[i] * amounts[i],
+                            action="Məhsul satışı icra edildi"
                         )
                     else:
                         if customeractionlist.id is not None:
                             customeractionlist.delete()
 
-            
             response_data = {
                 "message": f"Seçilmiş məhsullar '{customer}' müştəriyə satıldı."
             }
             return Response(response_data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)    
 class PaymentListAPIView(ListAPIView):
     queryset = Payment.objects.all()
     serializer_class = PaymentSerializer
@@ -2071,11 +2096,12 @@ class DashboardAPIView(APIView):
     def _get_sale_total_cost(self, sale):
         if not sale or not sale.product:
             return Decimal('0')
-        
+
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
-        cost_price = Decimal(str(sale.product.cost_price)) if sale.product.cost_price else Decimal('0')
-        
+    # DƏYİŞDİ: sale.product.cost_price (canlı) yox, sale.cost_price (FIFO snapshot)
+        cost_price = Decimal(str(sale.cost_price)) if sale.cost_price else Decimal('0')
+
         return multiplier * amount * cost_price
 
     def _get_purchase_total_value(self, purchase):
