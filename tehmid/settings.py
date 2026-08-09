@@ -14,11 +14,11 @@ SECRET_KEY = 'django-insecure-&$eds9q*826mv(gihrxjse1e%jmo(-vii890*wc7ju+8u$)@3=
 DEBUG = True
 
 ALLOWED_HOSTS = [
-    # "api.tehmidinsaat.com",
-    # "tehmidinsaat.com",
-    # "www.tehmidinsaat.com",
-    # "admin.tehmidinsaat.com",
-    "*"
+    "api.tehmidinsaat.com",
+    "tehmidinsaat.com",
+    "www.tehmidinsaat.com",
+    "admin.tehmidinsaat.com",
+    # "*"
     
 ]
 
