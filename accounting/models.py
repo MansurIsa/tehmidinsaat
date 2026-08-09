@@ -230,6 +230,11 @@ class Sale(models.Model):
         help_text="Satış anında FIFO ilə hesablanmış çəkili orta maya dəyəri"
     )
 
+    consumed_batches = models.JSONField(
+        "İstifadə olunan partiyalar (FIFO)", default=list, blank=True,
+        help_text='Format: [{"purchase_id":.., "amount":.., "purchase_price":.., "date":..}, ...]'
+    )
+
     unit = models.CharField("Ölçü vahidi", max_length=10, choices=Product.UNITS, default="piece")
     unit_price = models.DecimalField(
         "Vahid qiyməti",

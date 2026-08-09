@@ -22,13 +22,22 @@ from decimal import Decimal
 
 from rest_framework.filters import BaseFilterBackend
 
+from datetime import timedelta
 
-def get_fifo_cost_and_consume(stock: Stock, amount: Decimal) -> Decimal:
+
+def get_fifo_cost_and_consume(stock: Stock, amount: Decimal):
     """
-    Stock-dan FIFO ilə `amount` qədər çıxarır və çəkili orta maya dəyərini qaytarır.
-    Batches format: [{"amount": ..., "purchase_price": <maya dəyəri>, "date": ..., "purchase_id": ...}, ...]
+    Stock-dan FIFO ilə `amount` qədər çıxarır.
+    Qaytarır: (weighted_avg_cost_price: Decimal, consumed_batches: list)
+
+    DƏYİŞDİ: artıq yalnız ortalama qiyməti yox, istifadə olunan HƏR BİR
+    əsl partiyanı da (öz orijinal purchase_id/amount/price-ı ilə) qaytarır.
+    Bu siyahı Sale.consumed_batches-də saxlanılmalıdır ki, sonradan
+    (edit/delete zamanı) partiyalar ortalama ilə yox, öz əsl
+    qiymətləri ilə geri qaytarıla bilsin — əks halda təkrarlanan
+    edit-lərdə FIFO dəqiqliyi itir.
     """
-    removed_batches = stock.remove_from_batches(amount)  # bu artıq stock.save() edir
+    removed_batches = stock.remove_from_batches(amount)
     total_cost = Decimal("0.00")
     total_amount = Decimal("0.00")
     for batch in removed_batches:
@@ -38,17 +47,37 @@ def get_fifo_cost_and_consume(stock: Stock, amount: Decimal) -> Decimal:
         total_amount += b_amount
 
     if total_amount > 0:
-        return (total_cost / total_amount).quantize(Decimal("0.01"))
-    return Decimal("0.00")
+        avg_cost = (total_cost / total_amount).quantize(Decimal("0.01"))
+    else:
+        avg_cost = Decimal("0.00")
+
+    return avg_cost, removed_batches
+
+
+def return_consumed_batches_to_stock(stock: Stock, consumed_batches):
+    """
+    YENİ: ortalama cost_price ilə tək partiya əlavə etmək əvəzinə,
+    FIFO zamanı istifadə olunmuş HƏR BİR əsl partiyanı öz orijinal
+    qiyməti ilə geri qaytarır.
+    """
+    if not consumed_batches:
+        return
+    for batch in consumed_batches:
+        stock.add_batch(
+            batch["amount"],
+            batch["purchase_price"],
+            batch.get("date") or timezone.now().date(),
+            purchase_id=batch.get("purchase_id"),
+        )
 
 
 def return_amount_to_stock(stock: Stock, amount: Decimal, cost_price: Decimal, date=None, purchase_id=None):
     """
-    Satış ləğv edildikdə / azaldıqda anbara geri qaytarılan miqdarı
-    yeni partiya kimi əlavə edir (FIFO ardıcıllığı üçün).
+    KÖHNƏ FUNKSİYA — artıq Sale axınlarında İSTİFADƏ OLUNMUR (ortalama
+    qiymətlə qaytardığı üçün FIFO dəqiqliyini pozur). Yalnız geriyə
+    uyğunluq üçün saxlanılıb; başqa modullarda lazım olarsa istifadə et.
     """
     stock.add_batch(amount, cost_price, date or timezone.now().date(), purchase_id=purchase_id)
-
 class TotalDebtFilterBackend(BaseFilterBackend):
     """
     Filter queryset by min_total_debt and max_total_debt query params.
@@ -1032,8 +1061,10 @@ class SaleListDestroyAPIView(DestroyAPIView):
 
         for sale in sales:
             if hasattr(sale.product, "stock"):
-                sale.product.stock.amount = sale.product.stock.amount + sale.amount
-                sale.product.stock.save()
+                # DƏYİŞDİ: manual amount artırmaq yerinə, əsl partiyaları öz qiymətləri ilə geri qaytar
+                return_consumed_batches_to_stock(sale.product.stock, sale.consumed_batches)
+                sale.consumed_batches = []
+                sale.save(update_fields=["consumed_batches"])
                 sale.product.amount = sale.product.stock.amount
                 sale.product.save()
 
@@ -1074,10 +1105,12 @@ class SaleCreateAPIView(CreateAPIView):
             product = Product.objects.get(id=sale_data["product"])
 
             if sale.status == "S" and hasattr(product, "stock"):
-                # DƏYİŞDİ: FIFO ilə maya dəyərini hesablayıb Sale.cost_price-ə yazırıq
-                fifo_cost = get_fifo_cost_and_consume(product.stock, Decimal(str(sale_data["amount"])))
+                # DƏYİŞDİ: FIFO ilə maya dəyərini hesablayıb Sale.cost_price-ə yazırıq,
+                # istifadə olunan partiyaları da consumed_batches-də saxlayırıq
+                fifo_cost, consumed = get_fifo_cost_and_consume(product.stock, Decimal(str(sale_data["amount"])))
                 sale.cost_price = fifo_cost
-                sale.save(update_fields=["cost_price"])
+                sale.consumed_batches = consumed
+                sale.save(update_fields=["cost_price", "consumed_batches"])
                 product.amount = product.stock.amount
                 product.save()
 
@@ -1111,16 +1144,17 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
         if serializer.is_valid():
             previous_instance_amount = instance.amount
             previous_instance_status = instance.status
-            previous_cost_price = instance.cost_price
+            previous_consumed_batches = instance.consumed_batches  # DƏYİŞDİ: ortalama əvəzinə əsl partiyalar
             serializer.save()
 
             customeractionlist = CustomerActionList.objects.create()
 
             if previous_instance_status == "G" and instance.status == "S":
                 if hasattr(instance.product, "stock"):
-                    fifo_cost = get_fifo_cost_and_consume(instance.product.stock, instance.amount)
+                    fifo_cost, consumed = get_fifo_cost_and_consume(instance.product.stock, instance.amount)
                     instance.cost_price = fifo_cost
-                    instance.save(update_fields=["cost_price"])
+                    instance.consumed_batches = consumed
+                    instance.save(update_fields=["cost_price", "consumed_batches"])
                     instance.product.amount = instance.product.stock.amount
                 instance.product.save()
                 ProductAction.objects.create(
@@ -1141,11 +1175,10 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                 )
             elif previous_instance_status == "S" and instance.status == "G":
                 if hasattr(instance.product, "stock"):
-                    # DƏYİŞDİ: geri qaytarılan miqdarı köhnə maya dəyəri ilə yeni partiya kimi geri qaytar
-                    return_amount_to_stock(
-                        instance.product.stock, previous_instance_amount,
-                        previous_cost_price, instance.datetime.date()
-                    )
+                    # DƏYİŞDİ: ortalama qiymət yox, əsl istifadə olunmuş partiyaları öz qiymətləri ilə geri qaytar
+                    return_consumed_batches_to_stock(instance.product.stock, previous_consumed_batches)
+                    instance.consumed_batches = []
+                    instance.save(update_fields=["consumed_batches"])
                     instance.product.amount = instance.product.stock.amount
                 instance.product.save()
                 ProductAction.objects.create(
@@ -1165,14 +1198,12 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                 )
             elif previous_instance_status == "S" and instance.status == "S":
                 if hasattr(instance.product, "stock"):
-                    # DƏYİŞDİ: əvvəlcə köhnə miqdarı köhnə maya dəyəri ilə geri qaytar, sonra yeni miqdarı FIFO ilə çıxar
-                    return_amount_to_stock(
-                        instance.product.stock, previous_instance_amount,
-                        previous_cost_price, instance.datetime.date()
-                    )
-                    fifo_cost = get_fifo_cost_and_consume(instance.product.stock, instance.amount)
+                    # DƏYİŞDİ: əvvəlcə əsl partiyaları öz qiymətləri ilə geri qaytar, sonra yeni miqdarı FIFO ilə çıxar
+                    return_consumed_batches_to_stock(instance.product.stock, previous_consumed_batches)
+                    fifo_cost, consumed = get_fifo_cost_and_consume(instance.product.stock, instance.amount)
                     instance.cost_price = fifo_cost
-                    instance.save(update_fields=["cost_price"])
+                    instance.consumed_batches = consumed
+                    instance.save(update_fields=["cost_price", "consumed_batches"])
                     instance.product.amount = instance.product.stock.amount
                 instance.product.save()
                 ProductAction.objects.create(
@@ -1193,16 +1224,13 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                 )
             return Response(serializer.data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
+    
     def delete(self, request, *args, **kwargs):
         instance = self.get_object()
         if instance.status == 'S':
             customeractionlist = CustomerActionList.objects.create()
-            # DƏYİŞDİ: silinən satışın miqdarını öz maya dəyəri ilə anbara geri qaytar
-            return_amount_to_stock(
-                instance.product.stock, instance.amount,
-                instance.cost_price, instance.datetime.date()
-            )
+            # DƏYİŞDİ: ortalama qiymət yox, əsl istifadə olunmuş partiyaları öz qiymətləri ilə geri qaytar
+            return_consumed_batches_to_stock(instance.product.stock, instance.consumed_batches)
             instance.product.amount = instance.product.stock.amount
             instance.product.save()
             ProductAction.objects.create(
@@ -1220,8 +1248,7 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                 action="Məhsul satışı ləğv edildi"
             )
 
-        return super().delete(request, *args, **kwargs)
-    
+        return super().delete(request, *args, **kwargs)    
 class BulkSaleAPIView(APIView):
     def post(self, request):
         serializer = BulkSaleSerializer(data=request.data)
@@ -1255,10 +1282,11 @@ class BulkSaleAPIView(APIView):
                         sale.price = prices[i]
                         sale.save()
                         if sale.status == "S" and hasattr(product, "stock"):
-                            # DƏYİŞDİ: FIFO ilə maya dəyərini hesabla
-                            fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                            # DƏYİŞDİ: FIFO ilə maya dəyərini hesabla, istifadə olunan partiyaları saxla
+                            fifo_cost, consumed = get_fifo_cost_and_consume(product.stock, sale.amount)
                             sale.cost_price = fifo_cost
-                            sale.save(update_fields=["cost_price"])
+                            sale.consumed_batches = consumed
+                            sale.save(update_fields=["cost_price", "consumed_batches"])
                             product.amount = product.stock.amount
                             product.save()
 
@@ -1284,7 +1312,7 @@ class BulkSaleAPIView(APIView):
                     else:
                         old_sale_status = sale.status
                         old_sale_amount = sale.amount
-                        old_sale_cost_price = sale.cost_price
+                        old_sale_consumed_batches = sale.consumed_batches  # DƏYİŞDİ: ortalama əvəzinə əsl partiyalar
                         sale.amount = amounts[i]
                         sale.status = statuses[i]
                         sale.datetime = datetimes[i]
@@ -1293,8 +1321,10 @@ class BulkSaleAPIView(APIView):
 
                         if old_sale_status == "S" and sale.status == "G":
                             if hasattr(product, "stock"):
-                                # DƏYİŞDİ: köhnə miqdarı köhnə maya dəyəri ilə geri qaytar
-                                return_amount_to_stock(product.stock, old_sale_amount, old_sale_cost_price, datetimes[i].date())
+                                # DƏYİŞDİ: əsl istifadə olunmuş partiyaları öz qiymətləri ilə geri qaytar
+                                return_consumed_batches_to_stock(product.stock, old_sale_consumed_batches)
+                                sale.consumed_batches = []
+                                sale.save(update_fields=["consumed_batches"])
                                 product.amount = product.stock.amount
                                 product.save()
 
@@ -1319,9 +1349,10 @@ class BulkSaleAPIView(APIView):
 
                         elif old_sale_status == "G" and sale.status == "S":
                             if hasattr(product, "stock"):
-                                fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                                fifo_cost, consumed = get_fifo_cost_and_consume(product.stock, sale.amount)
                                 sale.cost_price = fifo_cost
-                                sale.save(update_fields=["cost_price"])
+                                sale.consumed_batches = consumed
+                                sale.save(update_fields=["cost_price", "consumed_batches"])
                                 product.amount = product.stock.amount
                                 product.save()
 
@@ -1343,11 +1374,12 @@ class BulkSaleAPIView(APIView):
                             )
                         elif old_sale_status == "S" and sale.status == "S":
                             if hasattr(product, "stock"):
-                                # DƏYİŞDİ: köhnəni geri qaytar, yenisini FIFO ilə yenidən çıxar
-                                return_amount_to_stock(product.stock, old_sale_amount, old_sale_cost_price, datetimes[i].date())
-                                fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                                # DƏYİŞDİ: əvvəlcə əsl partiyaları geri qaytar, sonra yenidən FIFO ilə çıxar
+                                return_consumed_batches_to_stock(product.stock, old_sale_consumed_batches)
+                                fifo_cost, consumed = get_fifo_cost_and_consume(product.stock, sale.amount)
                                 sale.cost_price = fifo_cost
-                                sale.save(update_fields=["cost_price"])
+                                sale.consumed_batches = consumed
+                                sale.save(update_fields=["cost_price", "consumed_batches"])
                                 product.amount = product.stock.amount
                                 product.save()
 
@@ -1384,10 +1416,11 @@ class BulkSaleAPIView(APIView):
                         status=statuses[i]
                     )
                     if sale.status == "S" and hasattr(product, "stock"):
-                        # DƏYİŞDİ: FIFO ilə maya dəyərini hesabla
-                        fifo_cost = get_fifo_cost_and_consume(product.stock, sale.amount)
+                        # DƏYİŞDİ: FIFO ilə maya dəyərini hesabla, istifadə olunan partiyaları saxla
+                        fifo_cost, consumed = get_fifo_cost_and_consume(product.stock, sale.amount)
                         sale.cost_price = fifo_cost
-                        sale.save(update_fields=["cost_price"])
+                        sale.consumed_batches = consumed
+                        sale.save(update_fields=["cost_price", "consumed_batches"])
                         product.amount = product.stock.amount
                         product.save()
 
@@ -2756,3 +2789,70 @@ class SupplierPaymentRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
             action = "Kassadan çıxış ləğv edildi"
         )
         return super().delete(request, *args, **kwargs)
+
+
+class DailyProfitAPIView(APIView):
+    """
+    Seçilmiş tarixdə edilmiş satışların ümumi mənfəətini qaytarır.
+    Query param: date=YYYY-MM-DD (məcburidir)
+    """
+    permission_classes = (IsAuthenticated,)
+
+    def _get_multiplier(self, product):
+        if not product:
+            return Decimal('1')
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return Decimal(str(product.unit_weight))
+            if product.unit_length:
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
+
+    def _get_sale_profit(self, sale):
+        if not sale or not sale.product:
+            return Decimal('0')
+        multiplier = self._get_multiplier(sale.product)
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        cost_price = Decimal(str(sale.cost_price)) if sale.cost_price else Decimal('0')
+        return multiplier * amount * (price - cost_price)
+
+    def get(self, request):
+        date_str = request.query_params.get('date')
+        if not date_str:
+            return Response(
+                {"error": "'date' parametri məcburidir. Format: YYYY-MM-DD"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            d = date_str.split("-")
+            start_dt = datetime(int(d[0]), int(d[1]), int(d[2]))
+        except (ValueError, IndexError):
+            return Response(
+                {"error": "Tarix formatı yanlışdır. Format: YYYY-MM-DD"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        end_dt = start_dt + timedelta(days=1)
+
+        if timezone.is_aware(timezone.now()):
+            start_dt = timezone.make_aware(start_dt)
+            end_dt = timezone.make_aware(end_dt)
+
+        sales = Sale.objects.filter(
+            status="S",
+            datetime__gte=start_dt,
+            datetime__lt=end_dt
+        ).select_related("product")
+
+        total_profit = Decimal('0')
+        for sale in sales:
+            total_profit += self._get_sale_profit(sale)
+
+        return Response({
+            "date": date_str,
+            "total_profit": float(total_profit),
+            "sale_count": sales.count(),
+        }, status=status.HTTP_200_OK)
