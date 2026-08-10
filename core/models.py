@@ -101,11 +101,11 @@ class Product(models.Model):
     )
     name = models.CharField("Ad", max_length=256)
     image = models.ImageField("Şəkil", upload_to="product_imgs/", blank=True, null=True)
-    cost_price = models.DecimalField("Maya dəyəri", max_digits=10, decimal_places=2, default=Decimal("0.00"))
-    purchase_price = models.DecimalField("Alış qiyməti", max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    cost_price = models.DecimalField("Maya dəyəri", max_digits=13, decimal_places=3, default=Decimal("0.00"))
+    purchase_price = models.DecimalField("Alış qiyməti", max_digits=13, decimal_places=3, default=Decimal("0.00"))
     currency = models.CharField("Valyuta", max_length=1, default='M')
-    price = models.DecimalField("Satış qiyməti", max_digits=10, decimal_places=2, default=Decimal("0.00"))
-    discount_price = models.DecimalField("Endirimli qiyməti", max_digits=10, decimal_places=2, blank=True, null=True)
+    price = models.DecimalField("Satış qiyməti", max_digits=13, decimal_places=3, default=Decimal("0.00"))
+    discount_price = models.DecimalField("Endirimli qiyməti", max_digits=13, decimal_places=3, blank=True, null=True)
     category = models.ForeignKey(ProductCategory, verbose_name="Kateqoriya", on_delete=models.SET_NULL, related_name="category_products", blank=True, null=True)
     unit = models.CharField(
         "Ölçü vahidi", max_length=10, choices=UNITS, default="piece"

@@ -747,15 +747,18 @@ class BulkPurchaseSerializer(serializers.Serializer):
     status = serializers.CharField()
     currency = serializers.CharField()
     products = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
-    amounts = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
-    purchase_prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
-    cost_prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
-    prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
-    discount_prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
+    amounts = serializers.ListField(
+    child=serializers.DecimalField(max_digits=13, decimal_places=3),
+    allow_empty=False
+)
+    purchase_prices = serializers.ListField(child=serializers.DecimalField(max_digits=13, decimal_places=3), allow_empty=False)
+    cost_prices = serializers.ListField(child=serializers.DecimalField(max_digits=13, decimal_places=3), allow_empty=False)
+    prices = serializers.ListField(child=serializers.DecimalField(max_digits=13, decimal_places=3), allow_empty=False)
+    discount_prices = serializers.ListField(child=serializers.DecimalField(max_digits=13, decimal_places=3), allow_empty=False)
     # Yeni sahə - vahidlərin siyahısı (hər məhsul üçün)
     units = serializers.ListField(child=serializers.CharField(), required=False)
     # Yeni sahə - vahid qiymətləri (1 kq və ya 1 metr üçün)
-    unit_prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), required=False)
+    unit_prices = serializers.ListField(child=serializers.DecimalField(max_digits=13, decimal_places=3), required=False)
 
     def validate(self, attrs):
         products = attrs.get('products', [])
@@ -798,8 +801,11 @@ class BulkSaleSerializer(serializers.Serializer):
     salelist = serializers.IntegerField(required=False)
     customer = serializers.IntegerField()
     products = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
-    prices = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
-    amounts = serializers.ListField(child=serializers.DecimalField(max_digits=10, decimal_places=2), allow_empty=False)
+    prices = serializers.ListField(child=serializers.DecimalField(max_digits=13, decimal_places=3), allow_empty=False)
+    amounts = serializers.ListField(
+    child=serializers.DecimalField(max_digits=13, decimal_places=3),
+    allow_empty=False
+)
     datetimes = serializers.ListField(child=serializers.DateTimeField(), allow_empty=False)
     statuses = serializers.ListField(child=serializers.CharField(), allow_empty=False)
     # Yeni sahə - vahidlərin siyahısı (hər məhsul üçün)

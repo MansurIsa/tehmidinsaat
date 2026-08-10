@@ -17,23 +17,24 @@ class Purchase(models.Model):
         ('G', 'Gözləyir'),
         ('A', 'Anbarda')
     )
+    
     supplier = models.ForeignKey(CustomUser, on_delete=models.CASCADE, related_name="supplier_purchases")
     product = models.ForeignKey(Product, verbose_name="Məhsul", on_delete=models.CASCADE, related_name="purchases")
     purchaselist = models.ForeignKey(PurchaseList, on_delete=models.CASCADE, related_name="purchaselist_purchases", blank=True, null=True)
     amount = models.DecimalField("Miqdar", max_digits=10, decimal_places=2, default=Decimal("0.00"))
-    price = models.DecimalField("Alış qiyməti", max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    price = models.DecimalField("Alış qiyməti", max_digits=13, decimal_places=3, default=Decimal("0.00"))
     date = models.DateField("Alış tarixi", blank=True, null=True)
     status = models.CharField("Status", choices=STATUS, max_length=1, default='G')
 
     # Hər alışın öz "anlıq" (snapshot) qiymətləri
     cost_price = models.DecimalField(
-        "Maya dəyəri", max_digits=10, decimal_places=2, default=Decimal("0.00")
+        "Maya dəyəri", max_digits=13, decimal_places=3, default=Decimal("0.00")
     )
     sale_price = models.DecimalField(
-        "Satış qiyməti", max_digits=10, decimal_places=2, default=Decimal("0.00")
+        "Satış qiyməti", max_digits=13, decimal_places=3, default=Decimal("0.00")
     )
     discount_price = models.DecimalField(
-        "Endirimli qiymət", max_digits=10, decimal_places=2, blank=True, null=True
+        "Endirimli qiymət", max_digits=13, decimal_places=3, blank=True, null=True
     )
 
     unit = models.CharField(
@@ -41,8 +42,8 @@ class Purchase(models.Model):
     )
     unit_price = models.DecimalField(
         "Vahid qiyməti",
-        max_digits=10,
-        decimal_places=2,
+        max_digits=13,
+        decimal_places=3,
         blank=True,
         null=True,
         help_text="1 kq və ya 1 metrin qiyməti (əgər varsa)"
@@ -218,14 +219,14 @@ class Sale(models.Model):
     customer = models.ForeignKey(CustomUser, verbose_name="Müştəri", on_delete=models.CASCADE, related_name="customer_sales")
     salelist = models.ForeignKey(SaleList, verbose_name="Siyahı", on_delete=models.CASCADE, related_name="salelist_sales", blank=True, null=True)
     product = models.ForeignKey(Product, verbose_name="Məhsul", on_delete=models.CASCADE, related_name="product_sales")
-    amount = models.DecimalField("Miqdar", max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    amount = models.DecimalField("Miqdar", max_digits=13, decimal_places=3, default=Decimal("0.00"))
     datetime = models.DateTimeField("Tarix və vaxt", blank=True, null=True)
-    price = models.DecimalField("Satış qiyməti", max_digits=10, decimal_places=2, blank=True, null=True)
+    price = models.DecimalField("Satış qiyməti", max_digits=13, decimal_places=3, blank=True, null=True)
     status = models.CharField("Status", choices=STATUS, max_length=1, default='G')
 
     # YENİ: satış anında FIFO ilə hesablanmış çəkili orta maya dəyəri
     cost_price = models.DecimalField(
-        "Maya dəyəri (FIFO)", max_digits=10, decimal_places=2,
+        "Maya dəyəri (FIFO)", max_digits=13, decimal_places=3,
         default=Decimal("0.00"),
         help_text="Satış anında FIFO ilə hesablanmış çəkili orta maya dəyəri"
     )
@@ -238,8 +239,8 @@ class Sale(models.Model):
     unit = models.CharField("Ölçü vahidi", max_length=10, choices=Product.UNITS, default="piece")
     unit_price = models.DecimalField(
         "Vahid qiyməti",
-        max_digits=10,
-        decimal_places=2,
+        max_digits=13,
+        decimal_places=3,
         blank=True,
         null=True,
         help_text="1 kq və ya 1 metrin qiyməti (əgər varsa)"
