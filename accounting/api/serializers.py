@@ -411,14 +411,33 @@ class SaleSerializer(serializers.ModelSerializer):
 
     def get_profit(self, obj):
         """
-        YENİ: Gəlir = (satış qiyməti - FIFO maya dəyəri) * çarpan * miqdar
-        obj.cost_price artıq FIFO ilə hesablanmış "snapshot" dəyərdir.
+        Gəlir = satış dəyəri - maya dəyəri
+        DƏYİŞDİ: maya dəyəri obj.cost_price-ın (yuvarlaqlaşdırılmış orta
+        qiymət) yerinə, consumed_batches-dəki əsl partiya qiymətlərindən
+        Decimal ilə dəqiq hesablanır.
         """
-        multiplier = self._get_multiplier(obj)
-        amount = float(obj.amount) if obj.amount else 0
-        price = float(obj.price) if obj.price else 0
-        cost = float(obj.cost_price) if obj.cost_price else 0
-        return round(multiplier * amount * (price - cost), 2)
+        if not obj or not obj.product:
+            return 0
+
+        multiplier = Decimal(str(self._get_multiplier(obj)))
+        amount = Decimal(str(obj.amount)) if obj.amount else Decimal('0')
+        price = Decimal(str(obj.price)) if obj.price else Decimal('0')
+
+        revenue = multiplier * amount * price
+
+        if obj.consumed_batches:
+            batches_total = Decimal('0')
+            for batch in obj.consumed_batches:
+                b_amount = Decimal(str(batch["amount"]))
+                b_price = Decimal(str(batch["purchase_price"]))
+                batches_total += b_amount * b_price
+            cost = multiplier * batches_total
+        else:
+            cost_price = Decimal(str(obj.cost_price)) if obj.cost_price else Decimal('0')
+            cost = multiplier * amount * cost_price
+
+        profit = (revenue - cost).quantize(Decimal("0.01"))
+        return float(profit)
 
 class SaleListRetrieveSerializer(serializers.ModelSerializer):
     customer = serializers.SerializerMethodField()
@@ -435,44 +454,66 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
 
     # ================== KÖMƏKÇİ FUNKSİYALAR ==================
 
+    # ================== KÖMƏKÇİ FUNKSİYALAR ==================
+
     def _get_multiplier(self, product):
         if not product:
-            return 1
+            return Decimal('1')
 
         if product.unit == 'piece':
             if product.unit_weight:
-                return float(product.unit_weight)
+                return Decimal(str(product.unit_weight))
             if product.unit_length:
-                return float(product.unit_length)
-            return 1
-        return 1
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
 
     def _get_total_value(self, sale):
         """
         Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
         """
         if not sale or not sale.product:
-            return 0
+            return Decimal('0')
 
         multiplier = self._get_multiplier(sale.product)
-        amount = float(sale.amount) if sale.amount else 0
-        price = float(sale.price) if sale.price else 0
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
 
         return multiplier * amount * price
 
     def _get_product_cost_value(self, sale):
         """
-        DƏYİŞDİ: sale.product.cost_price (canlı, dəyişkən) yox,
-        sale.cost_price (satış anında FIFO ilə hesablanmış snapshot) üzərindən.
+        sale.cost_price (satış anında FIFO ilə hesablanmış, YUVARLAQLAŞDIRILMIŞ
+        orta snapshot) üzərindən — fallback məqsədilə saxlanılır.
         """
         if not sale:
-            return 0
+            return Decimal('0')
 
         multiplier = self._get_multiplier(sale.product)
-        amount = float(sale.amount) if sale.amount else 0
-        cost_price = float(sale.cost_price) if sale.cost_price else 0
+        amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
+        cost_price = Decimal(str(sale.cost_price)) if sale.cost_price else Decimal('0')
 
         return multiplier * amount * cost_price
+
+    def _get_exact_cost_value(self, sale):
+        """
+        consumed_batches-dəki HƏR BİR əsl partiyanın öz DƏQİQ (yuvarlaqlaşdırılmamış)
+        qiymətindən maya dəyərini hesablayır. Köhnə/consumed_batches olmayan
+        qeydlərdə _get_product_cost_value-a fallback edir.
+        """
+        if not sale or not sale.product:
+            return Decimal('0')
+
+        if sale.consumed_batches:
+            multiplier = self._get_multiplier(sale.product)
+            batches_total = Decimal('0')
+            for batch in sale.consumed_batches:
+                b_amount = Decimal(str(batch["amount"]))
+                b_price = Decimal(str(batch["purchase_price"]))
+                batches_total += b_amount * b_price
+            return multiplier * batches_total
+
+        return self._get_product_cost_value(sale)
 
     # ================== GETTER METODLARI ==================
 
@@ -492,19 +533,25 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
         """Müştərinin ümumi ödədiyi məbləğ"""
         customer = self.get_customer_obj(obj)
         if not customer:
-            return 0
+            return Decimal('0')
 
         payments = Payment.objects.filter(customer=customer)
-        return sum(float(payment.amount) for payment in payments)
+        total = Decimal('0')
+        for payment in payments:
+            total += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
+        return total
 
     def get_total_supplier_paid_amount(self, obj):
         """Tədarükçüyə ödənilən ümumi məbləğ"""
         customer = self.get_customer_obj(obj)
         if not customer:
-            return 0
+            return Decimal('0')
 
         payments = SupplierPayment.objects.filter(supplier=customer, currency="M")
-        return sum(float(payment.amount) for payment in payments)
+        total = Decimal('0')
+        for payment in payments:
+            total += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
+        return total
 
     def get_total_sales_amount(self, customer, before_id=None):
         """
@@ -515,7 +562,7 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
         if before_id:
             sales = sales.filter(id__lt=before_id)
 
-        total = 0
+        total = Decimal('0')
         for sale in sales:
             total += self._get_total_value(sale)
         return total
@@ -528,12 +575,12 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
             purchaselist__currency="M"
         )
 
-        total = 0
+        total = Decimal('0')
         for purchase in purchases:
             if purchase.product:
                 multiplier = self._get_multiplier(purchase.product)
-                amount = float(purchase.amount) if purchase.amount else 0
-                price = float(purchase.price) if purchase.price else 0
+                amount = Decimal(str(purchase.amount)) if purchase.amount else Decimal('0')
+                price = Decimal(str(purchase.price)) if purchase.price else Decimal('0')
                 total += multiplier * amount * price
         return total
 
@@ -553,16 +600,16 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
         total_supplier_paid = self.get_total_supplier_paid_amount(obj)
 
         old_debt = old_sales_amount - total_paid - total_purchase_amount + total_supplier_paid
-        return max(old_debt, 0)
+        return float(max(old_debt, Decimal('0')).quantize(Decimal("0.01")))
 
     def get_new_debt(self, obj):
         """
         Yeni borc - cari satışın məbləği (vahid * miqdar * qiymət)
         """
-        total = 0
+        total = Decimal('0')
         for sale in obj.salelist_sales.filter(status="S"):
             total += self._get_total_value(sale)
-        return total
+        return float(total.quantize(Decimal("0.01")))
 
     def get_paid_amount(self, obj):
         """
@@ -576,7 +623,7 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
         total_paid = self.get_total_paid_amount(obj)
 
         paid_amount = total_paid - old_sales_amount
-        return max(paid_amount, 0)
+        return float(max(paid_amount, Decimal('0')).quantize(Decimal("0.01")))
 
     def get_total_debt(self, obj):
         """
@@ -592,20 +639,22 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
         total_supplier_paid = self.get_total_supplier_paid_amount(obj)
 
         total_debt = total_sales - total_paid - total_purchase + total_supplier_paid
-        return max(total_debt, 0)
+        return float(max(total_debt, Decimal('0')).quantize(Decimal("0.01")))
 
     def get_total_profit(self, obj):
         """
-        Ümumi gəlir - satış qiyməti - FIFO maya dəyəri
+        Ümumi gəlir - satış qiyməti - FIFO maya dəyəri (consumed_batches-dən DƏQİQ)
         """
-        total_revenue = 0
-        total_cost = 0
+        total_revenue = Decimal('0')
+        total_cost = Decimal('0')
 
         for sale in obj.salelist_sales.filter(status="S"):
             total_revenue += self._get_total_value(sale)
-            total_cost += self._get_product_cost_value(sale)
+            total_cost += self._get_exact_cost_value(sale)
 
-        return total_revenue - total_cost
+        total_profit = total_revenue - total_cost
+        return float(total_profit.quantize(Decimal("0.01")))
+    
 class SaleListDestroySerializer(serializers.ModelSerializer):
     class Meta:
         model = SaleList

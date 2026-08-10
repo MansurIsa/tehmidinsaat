@@ -2127,14 +2127,25 @@ class DashboardAPIView(APIView):
         return multiplier * amount * price
 
     def _get_sale_total_cost(self, sale):
+        """
+        DƏYİŞDİ: sale.cost_price (yuvarlaqlaşdırılmış orta qiymət) yox,
+        consumed_batches-dəki əsl partiya qiymətlərindən dəqiq hesablanır.
+        """
         if not sale or not sale.product:
             return Decimal('0')
 
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
-    # DƏYİŞDİ: sale.product.cost_price (canlı) yox, sale.cost_price (FIFO snapshot)
-        cost_price = Decimal(str(sale.cost_price)) if sale.cost_price else Decimal('0')
 
+        if sale.consumed_batches:
+            batches_total = Decimal('0')
+            for batch in sale.consumed_batches:
+                b_amount = Decimal(str(batch["amount"]))
+                b_price = Decimal(str(batch["purchase_price"]))
+                batches_total += b_amount * b_price
+            return multiplier * batches_total
+
+        cost_price = Decimal(str(sale.cost_price)) if sale.cost_price else Decimal('0')
         return multiplier * amount * cost_price
 
     def _get_purchase_total_value(self, purchase):
@@ -2815,8 +2826,21 @@ class DailyProfitAPIView(APIView):
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
         price = Decimal(str(sale.price)) if sale.price else Decimal('0')
-        cost_price = Decimal(str(sale.cost_price)) if sale.cost_price else Decimal('0')
-        return multiplier * amount * (price - cost_price)
+
+        revenue = multiplier * amount * price
+
+        if sale.consumed_batches:
+            batches_total = Decimal('0')
+            for batch in sale.consumed_batches:
+                b_amount = Decimal(str(batch["amount"]))
+                b_price = Decimal(str(batch["purchase_price"]))
+                batches_total += b_amount * b_price
+            cost = multiplier * batches_total
+        else:
+            cost_price = Decimal(str(sale.cost_price)) if sale.cost_price else Decimal('0')
+            cost = multiplier * amount * cost_price
+
+        return revenue - cost
 
     def get(self, request):
         date_str = request.query_params.get('date')
@@ -2853,6 +2877,6 @@ class DailyProfitAPIView(APIView):
 
         return Response({
             "date": date_str,
-            "total_profit": float(total_profit),
+            "total_profit": float(total_profit.quantize(Decimal("0.01"))),
             "sale_count": sales.count(),
         }, status=status.HTTP_200_OK)
