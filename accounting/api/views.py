@@ -983,20 +983,22 @@ class SaleListUpdateAPIView(UpdateAPIView):
                 for sale in sales:
                     sale.customer = customer
                     sale.save()
+
             if s_status:
                 for sale in sales:
                     if sale.status == "S" and s_status == "G":
-                        sale.status = "G"
-                        sale.save()
-                        stock, created = Stock.objects.get_or_create(
-                            product = sale.product
-                        )
-                        stock.amount = stock.amount + sale.amount
-                        stock.save()
-                        sale.product.amount = stock.amount
-
-                        # if customeractionlist.id is None:
-                        #     customeractionlist.delete()
+                        # DÜZƏLİŞ: manual amount əvəzinə əsl partiyaları
+                        # öz orijinal qiymətləri ilə batches-ə geri qaytar
+                        if hasattr(sale.product, "stock"):
+                            stock = sale.product.stock
+                            return_consumed_batches_to_stock(stock, sale.consumed_batches)
+                            sale.consumed_batches = []
+                            sale.status = "G"
+                            sale.save(update_fields=["status", "consumed_batches"])
+                            sale.product.amount = stock.amount
+                        else:
+                            sale.status = "G"
+                            sale.save()
 
                         ProductAction.objects.create(
                             product = sale.product,
@@ -1013,19 +1015,23 @@ class SaleListUpdateAPIView(UpdateAPIView):
                             product_price = sale.price * sale.amount,
                             action = "Məhsul satışı ləğv edildi"
                         )
+
                     elif sale.status == "G" and s_status == "S":
-                        stock, created = Stock.objects.get_or_create(
-                            product = sale.product
-                        )
-                        if stock.amount >= sale.amount: 
-                            stock.amount = stock.amount - sale.amount
-                            stock.save()
-                            sale.status = "S"
-                            sale.save()
-                            sale.product.amount = stock.amount
-                        else:
+                        if not hasattr(sale.product, "stock"):
                             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-                        
+
+                        stock = sale.product.stock
+                        if stock.amount < sale.amount:
+                            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+                        # DÜZƏLİŞ: FIFO ilə çıxar, consumed_batches və cost_price-i qeyd et
+                        fifo_cost, consumed = get_fifo_cost_and_consume(stock, sale.amount)
+                        sale.cost_price = fifo_cost
+                        sale.consumed_batches = consumed
+                        sale.status = "S"
+                        sale.save(update_fields=["status", "cost_price", "consumed_batches"])
+                        sale.product.amount = stock.amount
+
                         ProductAction.objects.create(
                             product = sale.product,
                             customer = sale.customer,
@@ -1042,12 +1048,13 @@ class SaleListUpdateAPIView(UpdateAPIView):
                             product_price = sale.price * sale.amount,
                             action = "Məhsul satışı icra edildi"
                         )
+
                     sale.product.save()
+
             if dt:
                 sales.update(datetime=dt)
             return Response(serializer.data, status=status.HTTP_200_OK)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-                
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)                
     
 class SaleListDestroyAPIView(DestroyAPIView):
     queryset = SaleList.objects.all()
