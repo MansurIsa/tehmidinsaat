@@ -169,9 +169,71 @@ class AddToStockSerializer(serializers.Serializer):
 
 class StockSerializer(serializers.ModelSerializer):
     product = ProductSerializer()
+    total_cost_value = serializers.SerializerMethodField()
+    weighted_avg_cost_price = serializers.SerializerMethodField()
+    total_measure = serializers.SerializerMethodField()
+
     class Meta:
         model = Stock
-        fields = "__all__" 
+        fields = "__all__"
+
+    def _get_multiplier(self, product):
+        """
+        Məhsulun vahidinə görə çarpanı qaytarır
+        """
+        if not product:
+            return Decimal('1')
+
+        if product.unit == 'piece':
+            if product.unit_weight:
+                return Decimal(str(product.unit_weight))
+            if product.unit_length:
+                return Decimal(str(product.unit_length))
+            return Decimal('1')
+        return Decimal('1')
+
+    def get_total_cost_value(self, obj):
+        """
+        DÜZƏLİŞ: product.cost_price (son alışın snapshot dəyəri) ilə
+        deyil, HƏR PARTİYANIN öz qiymətindən hesablanan ümumi maya dəyəri.
+        """
+        if not obj.batches:
+            return 0.0
+
+        multiplier = self._get_multiplier(obj.product)
+        total = Decimal('0')
+        for batch in obj.batches:
+            b_amount = Decimal(str(batch["amount"]))
+            b_price = Decimal(str(batch["purchase_price"]))
+            total += b_amount * b_price * multiplier
+
+        return float(total.quantize(Decimal("0.01")))
+
+    def get_weighted_avg_cost_price(self, obj):
+        """
+        İnformativ məqsədlə: partiyaların miqdara görə çəkili orta qiyməti
+        (yalnız göstərmək üçün — hesablamalarda batches istifadə olunmalıdır)
+        """
+        if not obj.batches:
+            return float(obj.product.cost_price) if obj.product.cost_price else 0.0
+
+        total_amount = Decimal('0')
+        total_value = Decimal('0')
+        for batch in obj.batches:
+            b_amount = Decimal(str(batch["amount"]))
+            b_price = Decimal(str(batch["purchase_price"]))
+            total_amount += b_amount
+            total_value += b_amount * b_price
+
+        if total_amount > 0:
+            return float((total_value / total_amount).quantize(Decimal("0.01")))
+        return 0.0
+
+    def get_total_measure(self, obj):
+        """Anbardakı ümumi çəki/uzunluq (kq və ya m)"""
+        multiplier = self._get_multiplier(obj.product)
+        amount = Decimal(str(obj.amount)) if obj.amount else Decimal('0')
+        return float((amount * multiplier).quantize(Decimal("0.01"))) 
 
 class StockUpdateSerializer(serializers.ModelSerializer):
     class Meta:

@@ -2166,13 +2166,27 @@ class DashboardAPIView(APIView):
         return multiplier * amount * price
 
     def _get_stock_total_value(self, stock):
+        """
+        DÜZƏLİŞ: product.cost_price (son alışın snapshot dəyəri) yox,
+        HƏR PARTİYANIN öz qiymətindən hesablanan ümumi maya dəyəri.
+        """
         if not stock or not stock.product:
             return Decimal('0')
-        
-        multiplier = self._get_multiplier(stock.product)
+
+        product = stock.product
+        multiplier = self._get_multiplier(product)
+
+        if stock.batches:
+            total = Decimal('0')
+            for batch in stock.batches:
+                b_amount = Decimal(str(batch["amount"]))
+                b_price = Decimal(str(batch["purchase_price"]))
+                total += b_amount * b_price * multiplier
+            return total
+
+        # Fallback: batches boşdursa
         amount = Decimal(str(stock.amount)) if stock.amount else Decimal('0')
-        cost_price = Decimal(str(stock.product.cost_price)) if stock.product.cost_price else Decimal('0')
-        
+        cost_price = Decimal(str(product.cost_price)) if product.cost_price else Decimal('0')
         return multiplier * amount * cost_price
 
     def _normalize_month(self, month_str):

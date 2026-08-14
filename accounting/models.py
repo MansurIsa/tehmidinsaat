@@ -189,12 +189,24 @@ class Stock(models.Model):
         return 0
 
     def get_total_cost(self):
-        """Anbardakı bütün məhsulların ümumi maya dəyəri"""
+        """Anbardakı bütün məhsulların ümumi maya dəyəri (vahidə görə düzgün)"""
         if not self.batches:
             return 0
+
+        product = self.product
+        if product.unit == 'piece':
+            if product.unit_weight:
+                multiplier = float(product.unit_weight)
+            elif product.unit_length:
+                multiplier = float(product.unit_length)
+            else:
+                multiplier = 1
+        else:
+            multiplier = 1
+
         total = 0
         for batch in self.batches:
-            total += float(batch["amount"]) * float(batch["purchase_price"])
+            total += float(batch["amount"]) * float(batch["purchase_price"]) * multiplier
         return total
 class SaleList(models.Model):
     class Meta:
