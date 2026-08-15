@@ -7,6 +7,7 @@ from core.models import (
     Activity, Service, Mission, BasketItem, Article, Order, OrderItem, WantedProduct
 )
 from accounting.models import ReturnBack
+from accounting.utils import get_effective_price
 from django.contrib.auth.password_validation import validate_password
 
 class CustomUserCreateSerializer(serializers.ModelSerializer):
@@ -70,16 +71,16 @@ class CustomUserRetrieveSerializer(serializers.ModelSerializer):
 
     def _get_sale_total_value(self, sale):
         """
-        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * effective_price
         """
         if not sale or not sale.product:
             return Decimal('0')
         
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
-        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        effective_price = get_effective_price(sale.customer, sale.price, sale.discount_price)
         
-        return multiplier * amount * price
+        return multiplier * amount * effective_price
 
     def _get_purchase_total_value(self, purchase):
         """

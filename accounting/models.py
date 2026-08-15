@@ -234,6 +234,9 @@ class Sale(models.Model):
     amount = models.DecimalField("Miqdar", max_digits=13, decimal_places=3, default=Decimal("0.00"))
     datetime = models.DateTimeField("Tarix və vaxt", blank=True, null=True)
     price = models.DecimalField("Satış qiyməti", max_digits=13, decimal_places=3, blank=True, null=True)
+    discount_price = models.DecimalField(
+        "Endirimli qiymət", max_digits=13, decimal_places=3, blank=True, null=True
+    )
     status = models.CharField("Status", choices=STATUS, max_length=1, default='G')
 
     # YENİ: satış anında FIFO ilə hesablanmış çəkili orta maya dəyəri

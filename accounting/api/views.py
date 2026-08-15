@@ -24,6 +24,8 @@ from rest_framework.filters import BaseFilterBackend
 
 from datetime import timedelta
 
+from accounting.utils import get_effective_price
+
 
 def get_fifo_cost_and_consume(stock: Stock, amount: Decimal):
     """
@@ -864,11 +866,23 @@ class ShortSaleListAPIView(ListAPIView):
             output_field=DecimalField()
         )
 
-        # Ümumi dəyər: multiplier * amount * price (yalnız status="S" olduqda)
+        # Effektiv qiymət: müştəri statusu "E" (endirim) və discount_price varsa -> discount_price
+        effective_price = Case(
+            When(
+                customer__status="E",
+                discount_price__isnull=False,
+                discount_price__gt=0,
+                then=F("discount_price")
+            ),
+            default=F("price"),
+            output_field=DecimalField()
+        )
+
+        # Ümumi dəyər: multiplier * amount * effective_price (yalnız status="S" olduqda)
         total_value = Case(
             When(
                 status="S",
-                then=F("amount") * F("price") * multiplier
+                then=F("amount") * effective_price * multiplier
             ),
             default=Value(0, output_field=DecimalField()),
             output_field=DecimalField()
@@ -1104,6 +1118,7 @@ class SaleCreateAPIView(CreateAPIView):
             "amount": request.data.get("amount"),
             "datetime": request.data.get("datetime"),
             "price": request.data.get("price"),
+            "discount_price": request.data.get("discount_price"),
             "status": request.data.get("status")
         }
         serializer = self.get_serializer(data=sale_data)
@@ -1124,6 +1139,13 @@ class SaleCreateAPIView(CreateAPIView):
             customer = CustomUser.objects.get(id=sale_data["customer"])
             dt = sale_data["datetime"].split("T")[0]
             dt_data = dt.split("-")
+
+            effective_price = get_effective_price(
+                customer,
+                sale_data["price"],
+                sale_data.get("discount_price")
+            )
+
             ProductAction.objects.create(
                 product=product,
                 customer=customer,
@@ -1135,7 +1157,7 @@ class SaleCreateAPIView(CreateAPIView):
                 customer=customer,
                 product=product,
                 date=datetime.date(year=int(dt_data[0]), month=int(dt_data[1]), day=int(int(dt_data[2]))),
-                product_price=Decimal(str(sale_data["price"])) * Decimal(str(sale_data["amount"]))
+                product_price=effective_price * Decimal(str(sale_data["amount"]))
             )
             response_data = {"message": "Satış edildi."}
             return Response(response_data, status=status.HTTP_201_CREATED)
@@ -1164,6 +1186,9 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                     instance.save(update_fields=["cost_price", "consumed_batches"])
                     instance.product.amount = instance.product.stock.amount
                 instance.product.save()
+
+                effective_price = get_effective_price(instance.customer, instance.price, instance.discount_price)
+
                 ProductAction.objects.create(
                     product=instance.product,
                     customer=instance.customer,
@@ -1177,7 +1202,7 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                     customer=instance.customer,
                     product=instance.product,
                     date=instance.datetime.date(),
-                    product_price=instance.price * instance.amount,
+                    product_price=effective_price * instance.amount,
                     action="Məhsul satışı icra edildi"
                 )
             elif previous_instance_status == "S" and instance.status == "G":
@@ -1188,6 +1213,9 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                     instance.save(update_fields=["consumed_batches"])
                     instance.product.amount = instance.product.stock.amount
                 instance.product.save()
+
+                effective_price = get_effective_price(instance.customer, instance.price, instance.discount_price)
+
                 ProductAction.objects.create(
                     product=instance.product,
                     customer=instance.customer,
@@ -1200,7 +1228,7 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                     customer=instance.customer,
                     product=instance.product,
                     date=instance.datetime.date(),
-                    product_price=instance.price * instance.amount,
+                    product_price=effective_price * instance.amount,
                     action="Məhsul satışı ləğv edildi"
                 )
             elif previous_instance_status == "S" and instance.status == "S":
@@ -1213,6 +1241,9 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                     instance.save(update_fields=["cost_price", "consumed_batches"])
                     instance.product.amount = instance.product.stock.amount
                 instance.product.save()
+
+                effective_price = get_effective_price(instance.customer, instance.price, instance.discount_price)
+
                 ProductAction.objects.create(
                     product=instance.product,
                     customer=instance.customer,
@@ -1226,7 +1257,7 @@ class SaleRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
                     customer=instance.customer,
                     product=instance.product,
                     date=instance.datetime.date(),
-                    product_price=instance.price * instance.amount,
+                    product_price=effective_price * instance.amount,
                     action="Məhsul satışı icra edildi"
                 )
             return Response(serializer.data, status=status.HTTP_200_OK)
@@ -1264,6 +1295,7 @@ class BulkSaleAPIView(APIView):
             customer_id = serializer.validated_data["customer"]
             products_id = serializer.validated_data["products"]
             prices = serializer.validated_data["prices"]
+            discount_prices = serializer.validated_data.get("discount_prices", [])
             amounts = serializer.validated_data["amounts"]
             datetimes = serializer.validated_data["datetimes"]
             statuses = serializer.validated_data["statuses"]
@@ -1271,6 +1303,12 @@ class BulkSaleAPIView(APIView):
             seller = request.user
             customer = CustomUser.objects.get(id=customer_id)
             customeractionlist = CustomerActionList.objects.create()
+
+            # sale.price = prices[i]
+            # sale.discount_price = discount_prices[i] if i < len(discount_prices) else None  # YENİ
+            # sale.datetime = datetimes[i]
+            # sale.status = statuses[i]
+            # sale.save()
 
             if salelist_id:
                 salelist = SaleList.objects.get(id=salelist_id)
@@ -1287,6 +1325,7 @@ class BulkSaleAPIView(APIView):
                         sale.amount = amounts[i]
                         sale.datetime = datetimes[i]
                         sale.price = prices[i]
+                        sale.discount_price = discount_prices[i] if i < len(discount_prices) else None
                         sale.save()
                         if sale.status == "S" and hasattr(product, "stock"):
                             # DƏYİŞDİ: FIFO ilə maya dəyərini hesabla, istifadə olunan partiyaları saxla
@@ -1296,6 +1335,8 @@ class BulkSaleAPIView(APIView):
                             sale.save(update_fields=["cost_price", "consumed_batches"])
                             product.amount = product.stock.amount
                             product.save()
+
+                            effective_price = get_effective_price(customer, sale.price, sale.discount_price)
 
                             ProductAction.objects.create(
                                 product=product,
@@ -1310,7 +1351,7 @@ class BulkSaleAPIView(APIView):
                                 customer=customer,
                                 product=product,
                                 date=datetimes[i].date(),
-                                product_price=prices[i] * amounts[i],
+                                product_price=effective_price * amounts[i],
                                 action="Məhsul satışı icra edildi"
                             )
                         else:
@@ -1324,7 +1365,10 @@ class BulkSaleAPIView(APIView):
                         sale.status = statuses[i]
                         sale.datetime = datetimes[i]
                         sale.price = prices[i]
+                        sale.discount_price = discount_prices[i] if i < len(discount_prices) else None
                         sale.save()
+
+                        effective_price = get_effective_price(customer, sale.price, sale.discount_price)
 
                         if old_sale_status == "S" and sale.status == "G":
                             if hasattr(product, "stock"):
@@ -1350,7 +1394,7 @@ class BulkSaleAPIView(APIView):
                                 customer=customer,
                                 product=product,
                                 date=datetimes[i].date(),
-                                product_price=prices[i] * amounts[i],
+                                product_price=effective_price * amounts[i],
                                 action="Məhsul satışı ləğv edildi"
                             )
 
@@ -1376,7 +1420,7 @@ class BulkSaleAPIView(APIView):
                                 customer=customer,
                                 product=product,
                                 date=datetimes[i].date(),
-                                product_price=prices[i] * amounts[i],
+                                product_price=effective_price * amounts[i],
                                 action="Məhsul satışı icra edildi"
                             )
                         elif old_sale_status == "S" and sale.status == "S":
@@ -1403,7 +1447,7 @@ class BulkSaleAPIView(APIView):
                                 customer=customer,
                                 product=product,
                                 date=datetimes[i].date(),
-                                product_price=prices[i] * (amounts[i] - old_sale_amount),
+                                product_price=effective_price * (amounts[i] - old_sale_amount),
                                 action="Məhsul satışı icra edildi"
                             )
 
@@ -1420,6 +1464,7 @@ class BulkSaleAPIView(APIView):
                         amount=amounts[i],
                         datetime=datetimes[i],
                         price=prices[i],
+                        discount_price=discount_prices[i] if i < len(discount_prices) else None,
                         status=statuses[i]
                     )
                     if sale.status == "S" and hasattr(product, "stock"):
@@ -1430,6 +1475,8 @@ class BulkSaleAPIView(APIView):
                         sale.save(update_fields=["cost_price", "consumed_batches"])
                         product.amount = product.stock.amount
                         product.save()
+
+                        effective_price = get_effective_price(customer, sale.price, sale.discount_price)
 
                         ProductAction.objects.create(
                             product=product,
@@ -1444,7 +1491,7 @@ class BulkSaleAPIView(APIView):
                             customer=customer,
                             product=product,
                             date=datetimes[i].date(),
-                            product_price=prices[i] * amounts[i],
+                            product_price=effective_price * amounts[i],
                             action="Məhsul satışı icra edildi"
                         )
                     else:
@@ -1928,8 +1975,8 @@ class ReturnBackCreateAPIView(CreateAPIView):
             # ================== CUSTOMER ACTION ==================
             customeractionlist = CustomerActionList.objects.create()
             
-            # sale.price və sale.amount Decimal-ə çevir
-            sale_price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+            # sale.amount Decimal-ə çevir, qiyməti isə müştəri statusuna görə seç
+            sale_price = get_effective_price(sale.customer, sale.price, sale.discount_price)
             sale_amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
             
             CustomerAction.objects.create(
@@ -2022,7 +2069,7 @@ class ReturnBackRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
             
             customeractionlist = CustomerActionList.objects.create()
             
-            sale_price = Decimal(str(instance.sale.price)) if instance.sale.price else Decimal('0')
+            sale_price = get_effective_price(instance.sale.customer, instance.sale.price, instance.sale.discount_price)
             sale_amount = Decimal(str(instance.sale.amount)) if instance.sale.amount else Decimal('0')
             
             CustomerAction.objects.create(
@@ -2067,7 +2114,7 @@ class ReturnBackRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
         
         customeractionlist = CustomerActionList.objects.create()
         
-        sale_price = Decimal(str(instance.sale.price)) if instance.sale.price else Decimal('0')
+        sale_price = get_effective_price(instance.sale.customer, instance.sale.price, instance.sale.discount_price)
         sale_amount_new = Decimal(str(instance.sale.amount)) if instance.sale.amount else Decimal('0')
         
         CustomerAction.objects.create(
@@ -2129,9 +2176,9 @@ class DashboardAPIView(APIView):
         
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
-        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        effective_price = get_effective_price(sale.customer, sale.price, sale.discount_price)
         
-        return multiplier * amount * price
+        return multiplier * amount * effective_price
 
     def _get_sale_total_cost(self, sale):
         """
@@ -2411,9 +2458,9 @@ class SaleDynamicsAPIView(APIView):
         
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
-        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        effective_price = get_effective_price(sale.customer, sale.price, sale.discount_price)
         
-        return multiplier * amount * price
+        return multiplier * amount * effective_price
 
     def get(self, request, seller_id, filter_data, year=None):
         user = get_object_or_404(CustomUser, id=seller_id)
@@ -2561,16 +2608,16 @@ class MostInDebtedCustomerAPIView(APIView):
 
     def _get_sale_total_value(self, sale):
         """
-        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * effective_price
         """
         if not sale or not sale.product:
             return Decimal('0')
         
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
-        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        effective_price = get_effective_price(sale.customer, sale.price, sale.discount_price)
         
-        return multiplier * amount * price
+        return multiplier * amount * effective_price
 
     def _get_purchase_total_value(self, purchase):
         """
@@ -2901,3 +2948,4 @@ class DailyProfitAPIView(APIView):
             "total_profit": float(total_profit.quantize(Decimal("0.01"))),
             "sale_count": sales.count(),
         }, status=status.HTTP_200_OK)
+

@@ -82,6 +82,10 @@ class OrderAdmin(admin.ModelAdmin):
             with transaction.atomic():
                 salelist = SaleList.objects.create()
 
+                # DƏYİŞDİ: price həmişə məhsulun satış qiyməti, discount_price isə
+                # həmişə məhsulun endirimli qiyməti kimi yazılır. Hansının satışda
+                # istifadə olunacağı (müştəri statusuna görə) hesablama zamanı
+                # get_effective_price() ilə müəyyən edilir — burada qarışdırılmır.
                 sales = [
                     Sale(
                         seller=request.user,
@@ -90,18 +94,8 @@ class OrderAdmin(admin.ModelAdmin):
                         product=item.product,
                         amount=item.quantity,
                         datetime=timezone.now(),
-                        price = item.product.price
-                    )
-                    if obj.user.status == "S"
-                    else
-                    Sale(
-                        seller=request.user,
-                        customer=obj.user,
-                        salelist=salelist,
-                        product=item.product,
-                        amount=item.quantity,
-                        datetime=timezone.now(),
-                        price = item.product.discount_price
+                        price=item.product.price,
+                        discount_price=item.product.discount_price,
                     )
                     for item in obj.order_orderitems.all()
                 ]

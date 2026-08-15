@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 from accounting.models import PurchaseList, Purchase, Stock, SaleList, Sale, Payment, ProductAction, CustomerAction, ReturnBack, Expense, SupplierPayment, CustomerActionList
+from accounting.utils import get_effective_price
 from core.api.serializers import ProductSerializer, CustomUserSerializer
 from core.models import Product
 
@@ -279,16 +280,16 @@ class SaleListSerializer(serializers.ModelSerializer):
 
     def _get_sale_total_value(self, sale):
         """
-        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * effective_price
         """
         if not sale or not sale.product:
             return 0
         
         multiplier = self._get_multiplier(sale.product)
         amount = float(sale.amount) if sale.amount else 0
-        price = float(sale.price) if sale.price else 0
+        effective_price = get_effective_price(sale.customer, sale.price, sale.discount_price)
         
-        return multiplier * amount * price
+        return multiplier * amount * float(effective_price)
 
     def _get_sale_total_measure(self, sale):
         """
@@ -434,11 +435,11 @@ class SaleSerializer(serializers.ModelSerializer):
         return 1
 
     def get_total_value(self, obj):
-        """Ümumi dəyər: multiplier * amount * price"""
+        """Ümumi dəyər: multiplier * amount * effective_price (müştəri statusuna görə)"""
         multiplier = self._get_multiplier(obj)
         amount = float(obj.amount) if obj.amount else 0
-        price = float(obj.price) if obj.price else 0
-        return round(multiplier * amount * price, 2)
+        effective_price = get_effective_price(obj.customer, obj.price, obj.discount_price)
+        return round(multiplier * amount * float(effective_price), 2)
 
     def get_total_measure(self, obj):
         """Ümumi çəki/uzunluq"""
@@ -483,9 +484,9 @@ class SaleSerializer(serializers.ModelSerializer):
 
         multiplier = Decimal(str(self._get_multiplier(obj)))
         amount = Decimal(str(obj.amount)) if obj.amount else Decimal('0')
-        price = Decimal(str(obj.price)) if obj.price else Decimal('0')
+        effective_price = get_effective_price(obj.customer, obj.price, obj.discount_price)
 
-        revenue = multiplier * amount * price
+        revenue = multiplier * amount * effective_price
 
         if obj.consumed_batches:
             batches_total = Decimal('0')
@@ -532,16 +533,16 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
 
     def _get_total_value(self, sale):
         """
-        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * price
+        Bir satışın ümumi dəyərini hesablayır: multiplier * amount * effective_price
         """
         if not sale or not sale.product:
             return Decimal('0')
 
         multiplier = self._get_multiplier(sale.product)
         amount = Decimal(str(sale.amount)) if sale.amount else Decimal('0')
-        price = Decimal(str(sale.price)) if sale.price else Decimal('0')
+        effective_price = get_effective_price(sale.customer, sale.price, sale.discount_price)
 
-        return multiplier * amount * price
+        return multiplier * amount * effective_price
 
     def _get_product_cost_value(self, sale):
         """
@@ -864,6 +865,10 @@ class BulkSaleSerializer(serializers.Serializer):
     customer = serializers.IntegerField()
     products = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
     prices = serializers.ListField(child=serializers.DecimalField(max_digits=13, decimal_places=3), allow_empty=False)
+    discount_prices = serializers.ListField(
+        child=serializers.DecimalField(max_digits=13, decimal_places=3),
+        required=False
+    )
     amounts = serializers.ListField(
     child=serializers.DecimalField(max_digits=13, decimal_places=3),
     allow_empty=False

@@ -46,4 +46,5 @@ urlpatterns = [
     path('supplierpayment-create/', views.SupplierPaymentCreateAPIView.as_view()),
     path('supplierpayment-retrieve-update-delete/<int:id>/', views.SupplierPaymentRetrieveUpdateDestroyAPIView.as_view()),
     path('daily-profit/', views.DailyProfitAPIView.as_view()),
+    
 ]
