@@ -109,71 +109,39 @@ class TotalDebtFilterBackend(BaseFilterBackend):
 
         return filtered
     
+from django.utils.dateparse import parse_date
+
+
 class PurchaseDateFilterBackend(BaseFilterBackend):
     """
-    Filter queryset by min_total_debt and max_total_debt query params.
+    start_date / end_date (YYYY-MM-DD) üzrə PurchaseList filtri.
+    PurchaseListListAPIView.get_queryset()-dəki `date` annotasiyasından istifadə edir.
     """
     def filter_queryset(self, request, queryset, view):
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
+        start_date = parse_date(request.query_params.get('start_date') or '')
+        end_date = parse_date(request.query_params.get('end_date') or '')
 
-        if not start_date and not end_date:
-            return queryset
-
-        # convert to float
         if start_date:
-            st_dt = start_date.split("-")
-            start_date = datetime.date(int(st_dt[0]), int(st_dt[1]), int(st_dt[2]))
+            queryset = queryset.filter(date__gte=start_date)
         if end_date:
-            e_dt = end_date.split("-")
-            end_date = datetime.date(int(e_dt[0]), int(e_dt[1]), int(e_dt[2]))
+            queryset = queryset.filter(date__lte=end_date)
+        return queryset
 
-        # filter manually because total_debt is Python property
-        filtered = []
-        for purchaselist in queryset:
-            if not purchaselist.purchaselist_purchases.exists():
-                continue
-            p_date = purchaselist.purchaselist_purchases.first().date
-            if start_date is not None and p_date < start_date:
-                continue
-            if end_date is not None and p_date > end_date:
-                continue
-            filtered.append(purchaselist)
 
-        return filtered
-    
 class SaleDateFilterBackend(BaseFilterBackend):
     """
-    Filter queryset by min_total_debt and max_total_debt query params.
+    start_date / end_date (YYYY-MM-DD) üzrə SaleList filtri.
+    SaleListListAPIView.get_queryset()-dəki `dt` annotasiyasından istifadə edir.
     """
     def filter_queryset(self, request, queryset, view):
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
+        start_date = parse_date(request.query_params.get('start_date') or '')
+        end_date = parse_date(request.query_params.get('end_date') or '')
 
-        if not start_date and not end_date:
-            return queryset
-
-        # convert to float
         if start_date:
-            st_dt = start_date.split("-")
-            start_date = datetime.date(int(st_dt[0]), int(st_dt[1]), int(st_dt[2]))
+            queryset = queryset.filter(dt__date__gte=start_date)
         if end_date:
-            e_dt = end_date.split("-")
-            end_date = datetime.date(int(e_dt[0]), int(e_dt[1]), int(e_dt[2]))
-
-        # filter manually because total_debt is Python property
-        filtered = []
-        for salelist in queryset:
-            if not salelist.salelist_sales.exists():
-                continue
-            dt = salelist.salelist_sales.first().datetime.date()
-            if start_date is not None and dt < start_date:
-                continue
-            if end_date is not None and dt > end_date:
-                continue
-            filtered.append(salelist)
-
-        return filtered
+            queryset = queryset.filter(dt__date__lte=end_date)
+        return queryset
 
 class CustomPagination(PageNumberPagination):
     page_size = 10  # default olaraq hər səhifədə 10 obyekt
