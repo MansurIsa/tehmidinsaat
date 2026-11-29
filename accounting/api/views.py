@@ -14,7 +14,7 @@ from accounting.api.serializers import (
     CustomerActionListSerializer, ShortSaleSerializer
 )
 from core.models import Product, CustomUser
-from core.api.serializers import ProductSerializer, ProductUpdateSerializer, CustomUserSerializer
+from core.api.serializers import ProductSerializer, ProductUpdateSerializer, CustomUserSerializer,CustomUserRetrieveSerializer
 from django.shortcuts import get_object_or_404
 from datetime import datetime
 from django.utils import timezone
@@ -2674,6 +2674,46 @@ class MostInDebtedCustomerAPIView(APIView):
         
         return response
 
+
+class OurDebtsAPIView(APIView):
+    """Tədarükçülərə borcumuz (M, D, R ayrıca), səhifələmə ilə"""
+    permission_classes = (IsAdminUser,)
+
+    def get(self, request):
+        ser = CustomUserRetrieveSerializer()
+        eps = Decimal("0.0001")
+        rows = []
+        totals = {"M": Decimal("0"), "D": Decimal("0"), "R": Decimal("0")}
+
+        for customer in CustomUser.objects.filter(is_supplier=True):
+            debts = ser.get_our_debt_amount(customer)
+            if not debts:
+                continue
+            m, d, r = debts
+            if m <= eps and d <= eps and r <= eps:
+                continue
+            totals["M"] += m
+            totals["D"] += d
+            totals["R"] += r
+            rows.append({
+                "id": customer.id,
+                "username": customer.username,
+                "full_name": f"{customer.first_name} {customer.last_name}".strip() or customer.username,
+                "phone_number": customer.phone_number,
+                "debt_m": float(m),
+                "debt_d": float(d),
+                "debt_r": float(r),
+            })
+
+        rows.sort(key=lambda x: (x["debt_m"], x["debt_d"], x["debt_r"]), reverse=True)
+
+        paginator = CustomPagination()
+        page = paginator.paginate_queryset(rows, request)
+        response = paginator.get_paginated_response(page)
+        response.data["total_m"] = float(totals["M"])
+        response.data["total_d"] = float(totals["D"])
+        response.data["total_r"] = float(totals["R"])
+        return response
 
 class StockOutProductsListAPIView(ListAPIView):
     def get_queryset(self):
