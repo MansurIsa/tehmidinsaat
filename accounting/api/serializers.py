@@ -6,6 +6,8 @@ from accounting.utils import get_effective_price
 from core.api.serializers import ProductSerializer, CustomUserSerializer
 from core.models import Product
 
+from django.db.models import Max
+
 class PurchaseListSerializer(serializers.ModelSerializer):
     supplier = serializers.SerializerMethodField()
     amount = serializers.SerializerMethodField()
@@ -592,117 +594,232 @@ class SaleListRetrieveSerializer(serializers.ModelSerializer):
             return obj.salelist_sales.first().customer
         return None
 
-    def get_total_paid_amount(self, obj):
-        """Müştərinin ümumi ödədiyi məbləğ"""
-        customer = self.get_customer_obj(obj)
-        if not customer:
-            return Decimal('0')
+    # def get_total_paid_amount(self, obj):
+    #     """Müştərinin ümumi ödədiyi məbləğ"""
+    #     customer = self.get_customer_obj(obj)
+    #     if not customer:
+    #         return Decimal('0')
 
-        payments = Payment.objects.filter(customer=customer)
-        total = Decimal('0')
-        for payment in payments:
-            total += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
-        return total
+    #     payments = Payment.objects.filter(customer=customer)
+    #     total = Decimal('0')
+    #     for payment in payments:
+    #         total += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
+    #     return total
 
-    def get_total_supplier_paid_amount(self, obj):
-        """Tədarükçüyə ödənilən ümumi məbləğ"""
-        customer = self.get_customer_obj(obj)
-        if not customer:
-            return Decimal('0')
+    # def get_total_supplier_paid_amount(self, obj):
+    #     """Tədarükçüyə ödənilən ümumi məbləğ"""
+    #     customer = self.get_customer_obj(obj)
+    #     if not customer:
+    #         return Decimal('0')
 
-        payments = SupplierPayment.objects.filter(supplier=customer, currency="M")
-        total = Decimal('0')
-        for payment in payments:
-            total += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
-        return total
+    #     payments = SupplierPayment.objects.filter(supplier=customer, currency="M")
+    #     total = Decimal('0')
+    #     for payment in payments:
+    #         total += Decimal(str(payment.amount)) if payment.amount else Decimal('0')
+    #     return total
 
-    def get_total_sales_amount(self, customer, before_id=None):
+    # def get_total_sales_amount(self, customer, before_id=None):
+    #     """
+    #     Müştərinin ümumi satış məbləği (status='S')
+    #     before_id varsa, həmin ID-dən əvvəlkilər
+    #     """
+    #     sales = Sale.objects.filter(customer=customer, status="S")
+    #     if before_id:
+    #         sales = sales.filter(id__lt=before_id)
+
+    #     total = Decimal('0')
+    #     for sale in sales:
+    #         total += self._get_total_value(sale)
+    #     return total
+
+    # def get_total_purchase_amount(self, customer):
+    #     """Müştərinin ümumi alış məbləği (status='A', currency='M')"""
+    #     purchases = Purchase.objects.filter(
+    #         supplier=customer,
+    #         status="A",
+    #         purchaselist__currency="M"
+    #     )
+
+    #     total = Decimal('0')
+    #     for purchase in purchases:
+    #         if purchase.product:
+    #             multiplier = self._get_multiplier(purchase.product)
+    #             amount = Decimal(str(purchase.amount)) if purchase.amount else Decimal('0')
+    #             price = Decimal(str(purchase.price)) if purchase.price else Decimal('0')
+    #             total += multiplier * amount * price
+    #     return total
+
+    # # ================== SERIALIZER METODLARI ==================
+
+    # def get_old_debt(self, obj):
+    #     """
+    #     Köhnə borc - cari satışdan əvvəlki borc
+    #     """
+    #     customer = self.get_customer_obj(obj)
+    #     if not customer:
+    #         return 0
+
+    #     old_sales_amount = self.get_total_sales_amount(customer, obj.id)
+    #     total_purchase_amount = self.get_total_purchase_amount(customer)
+    #     total_paid = self.get_total_paid_amount(obj)
+    #     total_supplier_paid = self.get_total_supplier_paid_amount(obj)
+
+    #     old_debt = old_sales_amount - total_paid - total_purchase_amount + total_supplier_paid
+    #     return float(max(old_debt, Decimal('0')).quantize(Decimal("0.01")))
+
+    # def get_new_debt(self, obj):
+    #     """
+    #     Yeni borc - cari satışın məbləği (vahid * miqdar * qiymət)
+    #     """
+    #     total = Decimal('0')
+    #     for sale in obj.salelist_sales.filter(status="S"):
+    #         total += self._get_total_value(sale)
+    #     return float(total.quantize(Decimal("0.01")))
+
+    # def get_paid_amount(self, obj):
+    #     """
+    #     Müştərinin ödədiyi məbləğ
+    #     """
+    #     customer = self.get_customer_obj(obj)
+    #     if not customer:
+    #         return 0
+
+    #     old_sales_amount = self.get_total_sales_amount(customer, obj.id)
+    #     total_paid = self.get_total_paid_amount(obj)
+
+    #     paid_amount = total_paid - old_sales_amount
+    #     return float(max(paid_amount, Decimal('0')).quantize(Decimal("0.01")))
+
+    # def get_total_debt(self, obj):
+    #     """
+    #     Ümumi borc - bütün satışlar - ödənişlər - alışlar + tədarükçü ödənişləri
+    #     """
+    #     customer = self.get_customer_obj(obj)
+    #     if not customer:
+    #         return 0
+
+    #     total_sales = self.get_total_sales_amount(customer, None)
+    #     total_purchase = self.get_total_purchase_amount(customer)
+    #     total_paid = self.get_total_paid_amount(obj)
+    #     total_supplier_paid = self.get_total_supplier_paid_amount(obj)
+
+    #     total_debt = total_sales - total_paid - total_purchase + total_supplier_paid
+    #     return float(max(total_debt, Decimal('0')).quantize(Decimal("0.01")))
+
+
+
+    # ================== QAİMƏ ÜZRƏ BORC HESABLAMASI ==================
+
+    def _list_datetime(self, salelist):
+        """Qaimənin tarixi = daxilindəki satışların ən son datetime-ı"""
+        return salelist.salelist_sales.aggregate(dt=Max("datetime"))["dt"]
+
+    def _calc(self, obj):
         """
-        Müştərinin ümumi satış məbləği (status='S')
-        before_id varsa, həmin ID-dən əvvəlkilər
+        Hər qaimə üçün zaman çərçivəsinə görə hesablama.
+        Nəticə keşlənir ki, 4 field üçün təkrar sorğu getməsin.
         """
-        sales = Sale.objects.filter(customer=customer, status="S")
-        if before_id:
-            sales = sales.filter(id__lt=before_id)
+        cache = self.__dict__.setdefault("_calc_cache", {})
+        if obj.id in cache:
+            return cache[obj.id]
 
-        total = Decimal('0')
-        for sale in sales:
-            total += self._get_total_value(sale)
-        return total
+        customer = self.get_customer_obj(obj)
+        zero = Decimal("0")
+        if not customer:
+            result = dict(old=zero, new=zero, paid=zero, total=zero)
+            cache[obj.id] = result
+            return result
 
-    def get_total_purchase_amount(self, customer):
-        """Müştərinin ümumi alış məbləği (status='A', currency='M')"""
-        purchases = Purchase.objects.filter(
-            supplier=customer,
-            status="A",
-            purchaselist__currency="M"
+        start = self._list_datetime(obj)
+
+        # Bu müştərinin bütün qaimələri (tarix, id) sırası ilə
+        lists = list(
+            SaleList.objects.filter(salelist_sales__customer=customer)
+            .annotate(dt=Max("salelist_sales__datetime"))
+            .distinct()
+            .order_by("dt", "id")
+        )
+        idx = next((i for i, l in enumerate(lists) if l.id == obj.id), 0)
+        prev_ids = [l.id for l in lists[:idx]]
+        next_list = lists[idx + 1] if idx + 1 < len(lists) else None
+        end = next_list.dt if next_list else None  # None = indiyə qədər
+
+        # ---------- KÖHNƏ BORC (bu qaimədən əvvəl) ----------
+        old_sales = Sale.objects.filter(customer=customer, status="S").filter(
+            salelist_id__in=prev_ids
+        ).select_related("product", "customer")
+        old_sales_total = sum((self._get_total_value(s) for s in old_sales), zero)
+
+        pay_before = Payment.objects.filter(customer=customer, datetime__lt=start)
+        old_payments = sum((Decimal(str(p.amount or 0)) for p in pay_before), zero)
+
+        pur_before = Purchase.objects.filter(
+            supplier=customer, status="A", purchaselist__currency="M",
+            date__lt=start.date(),
+        ).select_related("product")
+        old_purchases = sum(
+            (self._purchase_value(p) for p in pur_before), zero
         )
 
-        total = Decimal('0')
-        for purchase in purchases:
-            if purchase.product:
-                multiplier = self._get_multiplier(purchase.product)
-                amount = Decimal(str(purchase.amount)) if purchase.amount else Decimal('0')
-                price = Decimal(str(purchase.price)) if purchase.price else Decimal('0')
-                total += multiplier * amount * price
-        return total
+        sp_before = SupplierPayment.objects.filter(
+            supplier=customer, currency="M", datetime__lt=start
+        )
+        old_sp = sum((Decimal(str(p.amount or 0)) for p in sp_before), zero)
+
+        old_debt = old_sales_total - old_payments - old_purchases + old_sp
+
+        # ---------- YENİ BORC (bu qaimənin özü) ----------
+        new_debt = sum(
+            (self._get_total_value(s) for s in
+             obj.salelist_sales.filter(status="S").select_related("product", "customer")),
+            zero,
+        )
+
+        # ---------- ÖDƏDİYİ (bu qaimədən növbəti qaimənin tarixinə qədər) ----------
+        pay_window = Payment.objects.filter(customer=customer, datetime__gte=start)
+        pur_window = Purchase.objects.filter(
+            supplier=customer, status="A", purchaselist__currency="M",
+            date__gte=start.date(),
+        ).select_related("product")
+        sp_window = SupplierPayment.objects.filter(
+            supplier=customer, currency="M", datetime__gte=start
+        )
+        if end:
+            pay_window = pay_window.filter(datetime__lt=end)
+            pur_window = pur_window.filter(date__lt=end.date())
+            sp_window = sp_window.filter(datetime__lt=end)
+
+        paid = sum((Decimal(str(p.amount or 0)) for p in pay_window), zero)
+        window_purchases = sum((self._purchase_value(p) for p in pur_window), zero)
+        window_sp = sum((Decimal(str(p.amount or 0)) for p in sp_window), zero)
+
+        total_debt = old_debt + new_debt - paid - window_purchases + window_sp
+
+        result = dict(old=old_debt, new=new_debt, paid=paid, total=total_debt)
+        cache[obj.id] = result
+        return result
+
+    def _purchase_value(self, purchase):
+        if not purchase or not purchase.product:
+            return Decimal("0")
+        multiplier = self._get_multiplier(purchase.product)
+        amount = Decimal(str(purchase.amount or 0))
+        price = Decimal(str(purchase.price or 0))
+        return multiplier * amount * price
 
     # ================== SERIALIZER METODLARI ==================
 
     def get_old_debt(self, obj):
-        """
-        Köhnə borc - cari satışdan əvvəlki borc
-        """
-        customer = self.get_customer_obj(obj)
-        if not customer:
-            return 0
-
-        old_sales_amount = self.get_total_sales_amount(customer, obj.id)
-        total_purchase_amount = self.get_total_purchase_amount(customer)
-        total_paid = self.get_total_paid_amount(obj)
-        total_supplier_paid = self.get_total_supplier_paid_amount(obj)
-
-        old_debt = old_sales_amount - total_paid - total_purchase_amount + total_supplier_paid
-        return float(max(old_debt, Decimal('0')).quantize(Decimal("0.01")))
+        return float(self._calc(obj)["old"].quantize(Decimal("0.01")))
 
     def get_new_debt(self, obj):
-        """
-        Yeni borc - cari satışın məbləği (vahid * miqdar * qiymət)
-        """
-        total = Decimal('0')
-        for sale in obj.salelist_sales.filter(status="S"):
-            total += self._get_total_value(sale)
-        return float(total.quantize(Decimal("0.01")))
+        return float(self._calc(obj)["new"].quantize(Decimal("0.01")))
 
     def get_paid_amount(self, obj):
-        """
-        Müştərinin ödədiyi məbləğ
-        """
-        customer = self.get_customer_obj(obj)
-        if not customer:
-            return 0
-
-        old_sales_amount = self.get_total_sales_amount(customer, obj.id)
-        total_paid = self.get_total_paid_amount(obj)
-
-        paid_amount = total_paid - old_sales_amount
-        return float(max(paid_amount, Decimal('0')).quantize(Decimal("0.01")))
+        return float(self._calc(obj)["paid"].quantize(Decimal("0.01")))
 
     def get_total_debt(self, obj):
-        """
-        Ümumi borc - bütün satışlar - ödənişlər - alışlar + tədarükçü ödənişləri
-        """
-        customer = self.get_customer_obj(obj)
-        if not customer:
-            return 0
-
-        total_sales = self.get_total_sales_amount(customer, None)
-        total_purchase = self.get_total_purchase_amount(customer)
-        total_paid = self.get_total_paid_amount(obj)
-        total_supplier_paid = self.get_total_supplier_paid_amount(obj)
-
-        total_debt = total_sales - total_paid - total_purchase + total_supplier_paid
-        return float(max(total_debt, Decimal('0')).quantize(Decimal("0.01")))
+        return float(self._calc(obj)["total"].quantize(Decimal("0.01")))
 
     def get_total_profit(self, obj):
         """
